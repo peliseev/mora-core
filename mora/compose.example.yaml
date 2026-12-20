@@ -1,0 +1,15 @@
+# Run mora-core locally. The secret is the one the gateway and Caddy send
+# in X-Mora-Service; keep it in .env, never in this file.
+# From this folder:
+#   openssl rand -hex 32 | sed 's/^/MORA_SERVICE_SECRET=/' > .env
+#   docker compose -f compose.example.yaml up --wait
+services:
+  core:
+    image: ghcr.io/peliseev/mora-core:mora-v0
+    env_file: .env
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - core-data:/data
+volumes:
+  core-data:

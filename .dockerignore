@@ -1,3 +1,7 @@
 node_modules/
 target/
 out/
+.git/
+qt/installer/
+mora/compose.example.yaml
+**/.env

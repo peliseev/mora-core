@@ -1,0 +1,1429 @@
+openapi: 3.1.0
+info:
+  title: Mora anki-core API
+  version: 1.0.0-draft
+  summary: Domain operations on a user's Anki collection.
+  description: |
+    Internal API of the open-source core `anki-core` (AGPL-3.0-or-later). The core
+    is the only process that opens collection files. The gateway calls it;
+    the only thing the core exposes to the outside is the Anki sync protocol.
+
+    Conventions (identifiers, time, errors, the op log) are in
+    `api/README.md`. Operations marked `x-mora-status: sketch` reserve a
+    place in the API; their details are not agreed yet.
+
+    Every request carries `X-Mora-Service` (the service secret) and
+    `X-Mora-User` (the user's UUID). Every change to a collection is an op
+    in the log, `POST /core/v1/ops`.
+  license:
+    name: AGPL-3.0-or-later
+    identifier: AGPL-3.0-or-later
+servers:
+  - url: http://anki-core:8080
+    description: Internal network
+security:
+  - service: []
+    user: []
+tags:
+  - name: System
+    description: Health and version.
+  - name: Collection
+    description: The user's collection as a whole.
+  - name: Study
+    description: Day pack and card rendering.
+  - name: Ops
+    description: The single write path into a collection.
+  - name: Notes
+    description: Notes, note types, preview and search.
+  - name: Decks
+    description: Deck tree with counts.
+  - name: Media
+    description: Media files of the collection.
+  - name: Sketch
+    description: A place reserved in the API; details are not agreed yet.
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      operationId: health
+      summary: Is the service alive
+      security: []
+      responses:
+        '200':
+          description: Up.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, version]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+                  version:
+                    type: string
+                    description: |
+                      Git tag of the core in the public repository, or
+                      `sha-<commit>` for a build from an untagged commit.
+                    examples: [mora-v0]
+
+  /core/v1/collection:
+    post:
+      tags: [Collection]
+      operationId: createCollection
+      summary: Create the user's collection from a template
+      description: |
+        Called at sign-up. The `intro` template holds the intro deck with the
+        same note GUIDs as the app bundle. Template cards have `mtime` set to
+        the template's build time.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [template]
+              properties:
+                template:
+                  type: string
+                  description: Template name, e.g. `intro-ru`, `intro-en`, `empty`.
+                  examples: [intro-ru]
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CollectionInfo'}
+        '409': {$ref: '#/components/responses/AlreadyExists'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+    get:
+      tags: [Collection]
+      operationId: getCollection
+      summary: Collection info
+      responses:
+        '200':
+          description: Info.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CollectionInfo'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    delete:
+      tags: [Collection, Sketch]
+      operationId: deleteCollection
+      summary: Delete the collection, media and snapshots
+      x-mora-status: sketch
+      responses:
+        '204':
+          description: Deleted.
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /core/v1/today:
+    get:
+      tags: [Study]
+      operationId: getToday
+      summary: Day pack
+      description: |
+        Without `deck_id`: queues of all top-level decks. With `deck_id`: one
+        exact queue for that deck, as Anki builds it when the deck is opened
+        (for a subdeck while online). The rest of the pack is the same.
+      parameters:
+        - name: deck_id
+          in: query
+          required: false
+          schema: {$ref: '#/components/schemas/AnkiId'}
+        - $ref: '#/components/parameters/UtcOffset'
+      responses:
+        '200':
+          description: Pack.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Pack'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Busy'}
+
+  /core/v1/cards/render:
+    post:
+      tags: [Study]
+      operationId: renderCards
+      summary: Render cards by a list of ids
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [card_ids]
+              properties:
+                card_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 200
+                  items: {$ref: '#/components/schemas/AnkiId'}
+                scripts:
+                  $ref: '#/components/schemas/ScriptsMode'
+      responses:
+        '200':
+          description: Renders. Cards that do not exist are listed in `missing`.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RenderResponse'}
+        '503': {$ref: '#/components/responses/Busy'}
+
+  /core/v1/notetypes:
+    get:
+      tags: [Notes]
+      operationId: listNotetypes
+      summary: Note types with fields and templates
+      responses:
+        '200':
+          description: List.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [notetypes]
+                properties:
+                  notetypes:
+                    type: array
+                    items: {$ref: '#/components/schemas/Notetype'}
+
+  /core/v1/notetypes/{notetype_id}/css:
+    get:
+      tags: [Study]
+      operationId: getNotetypeCss
+      summary: Note type CSS
+      parameters:
+        - $ref: '#/components/parameters/NotetypeId'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200':
+          description: CSS. `ETag` equals `css_key`.
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            text/css:
+              schema: {type: string}
+              example: |
+                .card { font-family: arial; font-size: 20px; text-align: center; }
+                .front { font-weight: bold; }
+        '304':
+          description: Not modified.
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /core/v1/media/{name}:
+    parameters:
+      - $ref: '#/components/parameters/MediaName'
+    get:
+      tags: [Media]
+      operationId: getMedia
+      summary: Media file
+      parameters:
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200':
+          description: The file. `ETag` is the sha1 of the content, `Content-Type` follows the extension.
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            '*/*':
+              schema:
+                type: string
+                contentMediaType: application/octet-stream
+        '304':
+          description: Not modified.
+        '404': {$ref: '#/components/responses/NotFound'}
+    put:
+      tags: [Media, Sketch]
+      operationId: putMedia
+      summary: Add a media file
+      description: For images from the editor and audio generated by an agent.
+      x-mora-status: sketch
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              contentMediaType: application/octet-stream
+      responses:
+        '201':
+          description: Added. The name may change if a file with that name and different content exists.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name]
+                properties:
+                  name: {type: string}
+        '413': {$ref: '#/components/responses/TooLarge'}
+
+  /core/v1/ops:
+    post:
+      tags: [Ops]
+      operationId: applyOps
+      summary: Apply log ops
+      description: |
+        Ops are applied in order, each in its own transaction. The batch is
+        not atomic: there is a result per op. Conflict rules, `mtime = at` and
+        idempotency by `op_id` are in the op log conventions of
+        `api/README.md`.
+      parameters:
+        - $ref: '#/components/parameters/UtcOffset'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ops]
+              properties:
+                ops:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  items: {$ref: '#/components/schemas/CoreOp'}
+                include_before:
+                  type: boolean
+                  default: false
+                  description: |
+                    Stage 5. Return the state of objects before the change,
+                    for the agent action log and undo.
+            examples:
+              session:
+                value:
+                  ops:
+                    - op_id: 0193e6a0-7c2a-7b11-9a1e-3c5d2f0a0001
+                      type: card.answer
+                      at: '2026-12-20T08:12:03.120Z'
+                      card_id: 1734590000123
+                      rating: again
+                      taken_ms: 5400
+                    - op_id: 0193e6a0-7c2a-7b11-9a1e-3c5d2f0a0002
+                      type: card.answer
+                      at: '2026-12-20T08:22:41.007Z'
+                      card_id: 1734590000123
+                      rating: good
+                      taken_ms: 2100
+                    - op_id: 0193e6a0-7c2a-7b11-9a1e-3c5d2f0a0003
+                      type: note.add
+                      at: '2026-12-20T08:25:00.000Z'
+                      temp_id: t1
+                      notetype_id: 1700000000001
+                      deck_id: 1700000000500
+                      fields: {Front: hvala, Back: thank you}
+                      tags: ['sr::A1']
+      responses:
+        '200':
+          description: A result per op, in the same order.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OpsResponse'}
+              examples:
+                session:
+                  value:
+                    results:
+                      - {op_id: 0193e6a0-7c2a-7b11-9a1e-3c5d2f0a0001, status: applied}
+                      - {op_id: 0193e6a0-7c2a-7b11-9a1e-3c5d2f0a0002, status: applied}
+                      - op_id: 0193e6a0-7c2a-7b11-9a1e-3c5d2f0a0003
+                        status: applied
+                        note_id: 1734600000200
+                        card_ids: [1734600000201]
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Busy'}
+
+  /core/v1/notes/{note_id}:
+    get:
+      tags: [Notes]
+      operationId: getNote
+      summary: Note with its cards
+      parameters:
+        - $ref: '#/components/parameters/NoteId'
+      responses:
+        '200':
+          description: Note.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NoteDetail'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /core/v1/notes/preview:
+    post:
+      tags: [Notes]
+      operationId: previewNote
+      summary: Render a note without saving it
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NoteDraft'}
+      responses:
+        '200':
+          description: A render of every card the note would create.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PreviewResponse'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+
+  /core/v1/notes/duplicates:
+    post:
+      tags: [Notes]
+      operationId: findDuplicates
+      summary: Notes of the same type with the same first field
+      description: Anki's rule. POST because the field may be long.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [notetype_id, fields]
+              properties:
+                notetype_id: {$ref: '#/components/schemas/AnkiId'}
+                fields: {$ref: '#/components/schemas/Fields'}
+      responses:
+        '200':
+          description: Notes found; an empty list means no duplicates.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [note_ids]
+                properties:
+                  note_ids:
+                    type: array
+                    items: {$ref: '#/components/schemas/AnkiId'}
+
+  /core/v1/notes:
+    get:
+      tags: [Notes, Sketch]
+      operationId: searchNotes
+      summary: Search notes with Anki search syntax
+      x-mora-status: sketch
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: {type: string}
+          examples:
+            tag:
+              value: 'tag:sr::A1 is:due'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of notes.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: '#/components/schemas/NoteDetail'}
+                  next_cursor: {type: string}
+
+  /core/v1/decks:
+    get:
+      tags: [Decks]
+      operationId: listDecks
+      summary: Deck tree with current counts
+      description: Deck changes are `deck.*` ops in `POST /core/v1/ops`.
+      parameters:
+        - $ref: '#/components/parameters/UtcOffset'
+      responses:
+        '200':
+          description: Decks as a flat list; the tree follows `parent_id`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [decks]
+                properties:
+                  decks:
+                    type: array
+                    items: {$ref: '#/components/schemas/Deck'}
+        '503': {$ref: '#/components/responses/Busy'}
+
+  /core/v1/presets/{preset_id}:
+    parameters:
+      - name: preset_id
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/AnkiId'}
+    get:
+      tags: [Sketch]
+      operationId: getPreset
+      summary: Deck preset settings
+      x-mora-status: sketch
+      responses:
+        '200':
+          description: Preset.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Preset'}
+    put:
+      tags: [Sketch]
+      operationId: updatePreset
+      summary: Update a preset
+      description: Becomes the `preset.update` log op once settings work starts.
+      x-mora-status: sketch
+      responses:
+        '200':
+          description: Preset.
+
+  /core/v1/presets/{preset_id}/optimize:
+    post:
+      tags: [Sketch]
+      operationId: optimizePreset
+      summary: Optimize the preset's FSRS parameters as a job
+      x-mora-status: sketch
+      parameters:
+        - name: preset_id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/AnkiId'}
+      responses:
+        '202':
+          description: Job created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Job'}
+
+  /core/v1/stats:
+    get:
+      tags: [Sketch]
+      operationId: getStats
+      summary: Summary for a period, forecast, problem cards
+      description: What `anki_tutor/stats.py` computes today.
+      x-mora-status: sketch
+      parameters:
+        - name: from
+          in: query
+          schema: {type: string, format: date}
+        - name: to
+          in: query
+          schema: {type: string, format: date}
+        - name: deck_id
+          in: query
+          schema: {$ref: '#/components/schemas/AnkiId'}
+      responses:
+        '200':
+          description: Statistics.
+
+  /core/v1/imports:
+    post:
+      tags: [Sketch]
+      operationId: startImport
+      summary: Import `.apkg` or `.colpkg` as a job
+      description: '`.colpkg` replaces the collection; the core takes a snapshot first.'
+      x-mora-status: sketch
+      requestBody:
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              contentMediaType: application/octet-stream
+      responses:
+        '202':
+          description: Job created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Job'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+
+  /core/v1/exports:
+    post:
+      tags: [Sketch]
+      operationId: startExport
+      summary: Export `.colpkg` or `.apkg` as a job
+      x-mora-status: sketch
+      responses:
+        '202':
+          description: Job created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Job'}
+
+  /core/v1/jobs/{job_id}:
+    get:
+      tags: [Sketch]
+      operationId: getJob
+      summary: Job status
+      x-mora-status: sketch
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Job.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Job'}
+
+  /core/v1/snapshots:
+    get:
+      tags: [Sketch]
+      operationId: listSnapshots
+      summary: Collection snapshots
+      x-mora-status: sketch
+      responses:
+        '200':
+          description: List.
+
+  /core/v1/snapshots/{snapshot_id}/restore:
+    post:
+      tags: [Sketch]
+      operationId: restoreSnapshot
+      summary: Restore the collection from a snapshot
+      description: Sends every Anki client into a full sync.
+      x-mora-status: sketch
+      parameters:
+        - name: snapshot_id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '202':
+          description: Job created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Job'}
+
+components:
+  securitySchemes:
+    service:
+      type: apiKey
+      in: header
+      name: X-Mora-Service
+      description: |
+        Shared secret of the gateway and the core. Missing or wrong: `401`
+        with code `service_unauthorized`, checked before any collection is
+        touched. Required on `/core/v1/*` and on the Anki sync protocol.
+    user:
+      type: apiKey
+      in: header
+      name: X-Mora-User
+      description: |
+        User UUID. The gateway authenticates the user; the core trusts the
+        value. Missing or not a UUID: `401` with code `user_invalid`, checked
+        before any collection is touched.
+
+  parameters:
+    IfNoneMatch:
+      name: If-None-Match
+      in: header
+      required: false
+      description: The `ETag` the gateway has; `304` if it still matches.
+      schema: {type: string}
+    UtcOffset:
+      name: X-Mora-Utc-Offset
+      in: header
+      required: false
+      description: |
+        The device's current UTC offset in minutes east of UTC (`+01:00` is
+        `60`), from `X-Utc-Offset` of the app. The core stores it in the
+        collection's synced config (`localOffset`, which Anki keeps in
+        minutes west, so negated), and the day boundary follows it. Anki
+        desktop writes the same value; devices in different time zones
+        overwrite each other, as between two Anki desktops. Without the
+        header the core uses the offset last stored in the collection.
+        A value that is not an integer in the range gives `400
+        invalid_request`.
+      schema:
+        type: integer
+        minimum: -720
+        maximum: 840
+      example: 60
+    NoteId:
+      name: note_id
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/AnkiId'}
+    NotetypeId:
+      name: notetype_id
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/AnkiId'}
+    MediaName:
+      name: name
+      in: path
+      required: true
+      description: File name as in the note field, URL-encoded.
+      schema: {type: string}
+    Limit:
+      name: limit
+      in: query
+      schema: {type: integer, minimum: 1, maximum: 200, default: 50}
+    Cursor:
+      name: cursor
+      in: query
+      schema: {type: string}
+
+  headers:
+    ETag:
+      schema: {type: string}
+    RetryAfter:
+      description: Seconds to wait before retrying.
+      schema: {type: integer}
+
+  responses:
+    InvalidRequest:
+      description: The request does not follow the contract.
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+    NotFound:
+      description: The object or the collection does not exist.
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+    AlreadyExists:
+      description: Already exists.
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+    TooLarge:
+      description: Over the limit.
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+    ValidationFailed:
+      description: Invalid data.
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+    Busy:
+      description: Anki has been syncing the collection for more than 10 s.
+      headers:
+        Retry-After: {$ref: '#/components/headers/RetryAfter'}
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+
+  schemas:
+    AnkiId:
+      type: integer
+      format: int64
+      minimum: 1
+      maximum: 9007199254740991
+      description: |
+        Anki identifier, the creation time in milliseconds. Fits a JSON
+        number exactly (at most 2^53 − 1).
+      examples: [1734590000123]
+
+    Problem:
+      type: object
+      description: RFC 9457. Codes are in `api/README.md`.
+      required: [code, title, status]
+      properties:
+        type: {type: string, format: uri}
+        title: {type: string}
+        status: {type: integer}
+        detail: {type: string}
+        code:
+          type: string
+          description: Machine-readable error code. The list is open.
+          examples: [collection_busy]
+        errors:
+          type: array
+          description: For `validation_failed`, what is wrong in which field.
+          items:
+            type: object
+            required: [pointer, detail]
+            properties:
+              pointer: {type: string, description: JSON Pointer to the request field}
+              detail: {type: string}
+
+    CollectionInfo:
+      type: object
+      required: [created_at, collection_bytes, media_bytes, note_count, card_count]
+      properties:
+        created_at: {type: string, format: date-time}
+        collection_bytes: {type: integer, format: int64}
+        media_bytes: {type: integer, format: int64}
+        note_count: {type: integer}
+        card_count: {type: integer}
+
+    Fields:
+      type: object
+      description: Note fields, field name to HTML.
+      additionalProperties: {type: string}
+      examples:
+        - {Front: dobar dan, Back: good day}
+
+    Rating:
+      type: string
+      enum: [again, hard, good, easy]
+
+    CardQueue:
+      type: string
+      description: Where the card is in the scheduler.
+      enum: [new, learning, review, relearning]
+
+    Counts:
+      type: object
+      required: [new, learning, review]
+      properties:
+        new: {type: integer}
+        learning: {type: integer}
+        review: {type: integer}
+
+    Intervals:
+      type: object
+      description: Interval until the next review for each button, in seconds.
+      required: [again, hard, good, easy]
+      properties:
+        again: {type: integer, format: int64}
+        hard: {type: integer, format: int64}
+        good: {type: integer, format: int64}
+        easy: {type: integer, format: int64}
+
+    Pack:
+      type: object
+      description: Everything needed to study offline until `day.cutoff`.
+      required: [pack_id, generated_at, day, presets, decks, queues, cards, notes, notetypes]
+      properties:
+        pack_id:
+          type: string
+          description: Pack version. The gateway returns it as `ETag`.
+        generated_at: {type: string, format: date-time}
+        day:
+          type: object
+          required: [today, cutoff]
+          properties:
+            today:
+              type: integer
+              description: Anki day number since the collection was created.
+            cutoff:
+              type: string
+              format: date-time
+              description: When the next Anki day starts. After that a sync is needed.
+        presets:
+          type: array
+          items: {$ref: '#/components/schemas/Preset'}
+        decks:
+          type: array
+          description: All decks, as a flat list.
+          items: {$ref: '#/components/schemas/Deck'}
+        queues:
+          type: array
+          description: A queue per top-level deck, or a single queue when `deck_id` is given.
+          items: {$ref: '#/components/schemas/Queue'}
+        cards:
+          type: array
+          description: All cards from the queues, each once.
+          items: {$ref: '#/components/schemas/QueueCard'}
+        notes:
+          type: array
+          description: Notes of the queued cards, for offline editing.
+          items: {$ref: '#/components/schemas/Note'}
+        notetypes:
+          type: array
+          description: All note types, for offline editing and new cards.
+          items: {$ref: '#/components/schemas/Notetype'}
+      examples:
+        - pack_id: p_7f3a91
+          generated_at: '2026-12-20T07:58:00.000Z'
+          day: {today: 1084, cutoff: '2026-12-21T03:00:00Z'}
+          presets:
+            - id: 1
+              name: Default
+              new_per_day: 20
+              reviews_per_day: 200
+              learning_steps_secs: [60, 600]
+              relearning_steps_secs: [600]
+              fsrs: {params: [0.4, 0.9, 2.3, 10.9, 4.93, 0.94, 0.86, 0.01, 1.49, 0.14, 0.94, 2.18, 0.05, 0.34, 1.26, 0.29, 2.61, 0.5, 0.6], desired_retention: 0.9}
+          decks:
+            - {id: 1700000000500, name: Serbian, parent_id: null, preset_id: 1, kind: normal, counts: {new: 12, learning: 1, review: 87}}
+            - {id: 1700000000501, name: 'Serbian::Verbs', parent_id: 1700000000500, preset_id: 1, kind: normal, counts: {new: 5, learning: 0, review: 30}}
+          queues:
+            - deck_id: 1700000000500
+              card_ids: [1734590000201, 1734590000123, 1734590000301]
+          cards:
+            - card_id: 1734590000123
+              note_id: 1734590000100
+              deck_id: 1700000000500
+              ord: 0
+              queue: review
+              card_mtime: 1734590000
+              render_key: r_9f2c
+              memory: {stability: 14.2, difficulty: 5.1}
+              intervals_secs: {again: 600, hard: 691200, good: 1555200, easy: 2592000}
+              flag: 0
+            - card_id: 1734590000201
+              note_id: 1734590000200
+              deck_id: 1700000000501
+              ord: 0
+              queue: learning
+              due_at: '2026-12-20T08:05:00.000Z'
+              remaining_steps: 1
+              card_mtime: 1734680000
+              render_key: r_77d1
+              memory: {stability: 0.6, difficulty: 6.4}
+              intervals_secs: {again: 60, hard: 360, good: 600, easy: 345600}
+              flag: 0
+            - card_id: 1734590000301
+              note_id: 1734590000300
+              deck_id: 1700000000500
+              ord: 0
+              queue: new
+              card_mtime: 1734700000
+              render_key: r_a410
+              memory: null
+              intervals_secs: {again: 60, hard: 360, good: 600, easy: 345600}
+              flag: 0
+          notes:
+            - note_id: 1734590000100
+              notetype_id: 1700000000001
+              fields: {Front: dobar dan, Back: good day}
+              tags: ['sr::A1']
+              note_mtime: 1734500000
+            - note_id: 1734590000200
+              notetype_id: 1700000000001
+              fields: {Front: čitati, Back: to read}
+              tags: ['sr::A1', 'sr::verbs']
+              note_mtime: 1734680000
+            - note_id: 1734590000300
+              notetype_id: 1700000000001
+              fields: {Front: hvala, Back: thank you}
+              tags: ['sr::A1']
+              note_mtime: 1734700000
+          notetypes:
+            - id: 1700000000001
+              name: Basic
+              kind: normal
+              fields: [{name: Front, ord: 0}, {name: Back, ord: 1}]
+              templates: [{name: Card 1, ord: 0}]
+              css_key: c_41ab
+
+    Preset:
+      type: object
+      description: A set of deck settings (deck config in Anki).
+      required: [id, name, new_per_day, reviews_per_day, learning_steps_secs, relearning_steps_secs, fsrs]
+      properties:
+        id: {$ref: '#/components/schemas/AnkiId'}
+        name: {type: string}
+        new_per_day: {type: integer}
+        reviews_per_day: {type: integer}
+        learning_steps_secs:
+          type: array
+          items: {type: integer}
+        relearning_steps_secs:
+          type: array
+          items: {type: integer}
+        fsrs:
+          type: [object, 'null']
+          description: FSRS parameters. `null` means FSRS is off in the collection (SM-2).
+          required: [params, desired_retention]
+          properties:
+            params:
+              type: array
+              items: {type: number}
+            desired_retention: {type: number}
+
+    Deck:
+      type: object
+      required: [id, name, parent_id, preset_id, kind, counts]
+      properties:
+        id: {$ref: '#/components/schemas/AnkiId'}
+        name:
+          type: string
+          description: Full name with `::`, as in Anki.
+        parent_id:
+          type: [integer, 'null']
+          format: int64
+          description: Anki id of the parent deck; `null` for a top-level deck.
+        preset_id:
+          type: [integer, 'null']
+          format: int64
+          description: Anki id of the preset; `null` for a filtered deck.
+        kind:
+          type: string
+          enum: [normal, filtered]
+        counts:
+          $ref: '#/components/schemas/Counts'
+
+    Queue:
+      type: object
+      required: [deck_id, card_ids]
+      properties:
+        deck_id: {$ref: '#/components/schemas/AnkiId'}
+        card_ids:
+          type: array
+          description: The order in which Anki would show the cards when the deck is opened.
+          items: {$ref: '#/components/schemas/AnkiId'}
+
+    QueueCard:
+      type: object
+      required: [card_id, note_id, deck_id, ord, queue, card_mtime, render_key, memory, intervals_secs, flag]
+      properties:
+        card_id: {$ref: '#/components/schemas/AnkiId'}
+        note_id: {$ref: '#/components/schemas/AnkiId'}
+        deck_id:
+          $ref: '#/components/schemas/AnkiId'
+        home_deck_id:
+          description: For a card in a filtered deck, its home deck.
+          $ref: '#/components/schemas/AnkiId'
+        ord:
+          type: integer
+          description: Template or cloze deletion number.
+        queue: {$ref: '#/components/schemas/CardQueue'}
+        due_at:
+          type: string
+          format: date-time
+          description: Only for intraday `learning` and `relearning`; do not show before this time.
+        remaining_steps:
+          type: integer
+          description: Learning steps left, for `learning` and `relearning`.
+        card_mtime: {type: integer, format: int64}
+        render_key: {type: string}
+        memory:
+          type: [object, 'null']
+          description: FSRS memory state. `null` for a new card or when FSRS is off.
+          required: [stability, difficulty]
+          properties:
+            stability: {type: number}
+            difficulty: {type: number}
+        intervals_secs: {$ref: '#/components/schemas/Intervals'}
+        flag:
+          type: integer
+          minimum: 0
+          maximum: 7
+
+    Note:
+      type: object
+      required: [note_id, notetype_id, fields, tags, note_mtime]
+      properties:
+        note_id: {$ref: '#/components/schemas/AnkiId'}
+        notetype_id: {$ref: '#/components/schemas/AnkiId'}
+        fields: {$ref: '#/components/schemas/Fields'}
+        tags:
+          type: array
+          items: {type: string}
+        note_mtime: {type: integer, format: int64}
+
+    NoteDetail:
+      allOf:
+        - $ref: '#/components/schemas/Note'
+        - type: object
+          required: [cards]
+          properties:
+            cards:
+              type: array
+              items:
+                type: object
+                required: [card_id, ord, deck_id, queue, render_key]
+                properties:
+                  card_id: {$ref: '#/components/schemas/AnkiId'}
+                  ord: {type: integer}
+                  deck_id: {$ref: '#/components/schemas/AnkiId'}
+                  queue:
+                    type: string
+                    enum: [new, learning, review, relearning, suspended, buried]
+                  render_key: {type: string}
+
+    NoteDraft:
+      type: object
+      required: [notetype_id, deck_id, fields]
+      properties:
+        notetype_id: {$ref: '#/components/schemas/AnkiId'}
+        deck_id: {$ref: '#/components/schemas/AnkiId'}
+        fields: {$ref: '#/components/schemas/Fields'}
+        tags:
+          type: array
+          items: {type: string}
+
+    Notetype:
+      type: object
+      required: [id, name, kind, fields, templates, css_key]
+      properties:
+        id: {$ref: '#/components/schemas/AnkiId'}
+        name: {type: string}
+        kind:
+          type: string
+          enum: [normal, cloze]
+        fields:
+          type: array
+          items:
+            type: object
+            required: [name, ord]
+            properties:
+              name: {type: string}
+              ord: {type: integer}
+        templates:
+          type: array
+          items:
+            type: object
+            required: [name, ord]
+            properties:
+              name: {type: string}
+              ord: {type: integer}
+        css_key:
+          type: string
+          description: CSS version. When it changes, fetch `GET …/css` again.
+
+    ScriptsMode:
+      type: string
+      description: |
+        `keep`: template JS stays, as in Anki (the app). `strip`: it is
+        removed (UI inside an agent chat, where the deck may be someone
+        else's).
+      enum: [keep, strip]
+      default: keep
+
+    Render:
+      type: object
+      required: [ord, notetype_id, css_key, question_html, answer_html, av, media]
+      properties:
+        card_id:
+          description: Absent in a note preview.
+          $ref: '#/components/schemas/AnkiId'
+        render_key:
+          type: string
+          description: Hash of the `mtime` of the card, note, note type and deck. Absent in a preview.
+        ord: {type: integer}
+        notetype_id: {$ref: '#/components/schemas/AnkiId'}
+        css_key: {type: string}
+        question_html:
+          type: string
+          description: |
+            Ready question HTML. Sound is `[anki:play:q:N]` markers that index
+            the `av` list. Type-in answer is the `<mora-type-answer>` element.
+            The client adds the `card cardN` classes and night mode.
+        answer_html: {type: string}
+        av:
+          type: array
+          items: {$ref: '#/components/schemas/AvTag'}
+        type_answer:
+          $ref: '#/components/schemas/TypeAnswer'
+        media:
+          type: array
+          description: Names of the media files the render refers to.
+          items: {type: string}
+      examples:
+        - card_id: 1734590000123
+          render_key: r_9f2c
+          ord: 0
+          notetype_id: 1700000000001
+          css_key: c_41ab
+          question_html: '<div class="front">dobar dan [anki:play:q:0]</div>'
+          answer_html: '<div class="front">dobar dan</div><hr id=answer><div>good day</div>'
+          av:
+            - {side: q, index: 0, kind: sound, file: dobar_dan.mp3}
+          media: [dobar_dan.mp3]
+
+    AvTag:
+      type: object
+      required: [side, index, kind]
+      properties:
+        side:
+          type: string
+          enum: [q, a]
+        index: {type: integer}
+        kind:
+          type: string
+          enum: [sound, tts]
+        file:
+          type: string
+          description: For `sound`.
+        lang:
+          type: string
+          description: For `tts`, as in Anki, e.g. `sr_RS`.
+        text:
+          type: string
+          description: For `tts`.
+        voices:
+          type: array
+          items: {type: string}
+        speed: {type: number}
+
+    TypeAnswer:
+      type: object
+      description: Type-in answer. The client does the comparison.
+      required: [field, expected, combining]
+      properties:
+        field: {type: string}
+        expected: {type: string}
+        combining:
+          type: boolean
+          description: Compare diacritics separately (`type:nc:` gives false).
+
+    RenderResponse:
+      type: object
+      required: [renders, missing]
+      properties:
+        renders:
+          type: array
+          items: {$ref: '#/components/schemas/Render'}
+        missing:
+          type: array
+          description: Cards that are gone, deleted in Anki desktop or by an agent.
+          items: {$ref: '#/components/schemas/AnkiId'}
+      examples:
+        - renders:
+            - card_id: 1734590000123
+              render_key: r_9f2c
+              ord: 0
+              notetype_id: 1700000000001
+              css_key: c_41ab
+              question_html: '<div class="front">dobar dan [anki:play:q:0]</div>'
+              answer_html: '<div class="front">dobar dan</div><hr id=answer><div>good day</div>'
+              av:
+                - {side: q, index: 0, kind: sound, file: dobar_dan.mp3}
+              media: [dobar_dan.mp3]
+            - card_id: 1734590000301
+              render_key: r_a410
+              ord: 0
+              notetype_id: 1700000000001
+              css_key: c_41ab
+              question_html: '<div class="front">hvala</div>'
+              answer_html: '<div class="front">hvala</div><hr id=answer><div>thank you</div>'
+              av: []
+              media: []
+          missing: [1734590000999]
+
+    PreviewResponse:
+      type: object
+      required: [renders]
+      properties:
+        renders:
+          type: array
+          description: Empty when the note would create no cards (e.g. an empty cloze).
+          items: {$ref: '#/components/schemas/Render'}
+
+    OpBase:
+      type: object
+      required: [op_id, type, at]
+      properties:
+        op_id:
+          type: string
+          format: uuid
+          description: |
+            UUIDv7. Idempotency key. A repeat with the same `op_id` returns
+            the first result. The body is compared without `at`: the gateway
+            may shift `at` differently on a retry.
+        type: {type: string}
+        at:
+          type: string
+          format: date-time
+          description: |
+            When the action happened. The core sets it as the object's
+            `mtime`. An `at` more than a minute ahead of the core's clock is
+            replaced by the core's time, so that a wrong clock cannot win
+            every later change.
+
+    CardRef:
+      type: object
+      description: A card by note GUID, for intro deck answers made before sign-up.
+      required: [note_guid, ord]
+      properties:
+        note_guid: {type: string}
+        ord: {type: integer}
+
+    CardTarget:
+      description: Exactly one of `card_id` and `card_ref`.
+      oneOf:
+        - type: object
+          required: [card_id]
+          properties:
+            card_id: {$ref: '#/components/schemas/AnkiId'}
+        - type: object
+          required: [card_ref]
+          properties:
+            card_ref: {$ref: '#/components/schemas/CardRef'}
+
+    CardAnswerOp:
+      allOf:
+        - $ref: '#/components/schemas/OpBase'
+        - $ref: '#/components/schemas/CardTarget'
+        - type: object
+          required: [rating, taken_ms]
+          properties:
+            type: {const: card.answer}
+            rating: {$ref: '#/components/schemas/Rating'}
+            taken_ms:
+              type: integer
+              minimum: 0
+              description: Time spent thinking, as in Anki's review history.
+
+    CardBuryOp:
+      allOf:
+        - $ref: '#/components/schemas/OpBase'
+        - $ref: '#/components/schemas/CardTarget'
+        - type: object
+          properties:
+            type: {const: card.bury}
+
+    CardSuspendOp:
+      allOf:
+        - $ref: '#/components/schemas/OpBase'
+        - $ref: '#/components/schemas/CardTarget'
+        - type: object
+          properties:
+            type: {const: card.suspend}
+
+    CardUnsuspendOp:
+      allOf:
+        - $ref: '#/components/schemas/OpBase'
+        - $ref: '#/components/schemas/CardTarget'
+        - type: object
+          properties:
+            type: {const: card.unsuspend}
+
+    CardFlagOp:
+      allOf:
+        - $ref: '#/components/schemas/OpBase'
+        - $ref: '#/components/schemas/CardTarget'
+        - type: object
+          required: [flag]
+          properties:
+            type: {const: card.flag}
+            flag: {type: integer, minimum: 0, maximum: 7}
+
+    NoteAddOp:
+      allOf:
+        - $ref: '#/components/schemas/OpBase'
+        - $ref: '#/components/schemas/NoteDraft'
+        - type: object
+          required: [temp_id]
+          properties:
+            type: {const: note.add}
+            temp_id:
+              type: string
+              description: Id on the device. The result carries the real `note_id` and `card_ids`.
+
+    NoteUpdateOp:
+      allOf:
+        - $ref: '#/components/schemas/OpBase'
+        - type: object
+          required: [note_id]
+          properties:
+            type: {const: note.update}
+            note_id: {$ref: '#/components/schemas/AnkiId'}
+            fields:
+              $ref: '#/components/schemas/Fields'
+              description: Changed fields only.
+            tags:
+              type: array
+              description: The full tag list. Without the field, tags stay as they are.
+              items: {type: string}
+
+    DeckCreateOp:
+      allOf:
+        - $ref: '#/components/schemas/OpBase'
+        - type: object
+          required: [name]
+          properties:
+            type: {const: deck.create}
+            name:
+              type: string
+              description: Full name with `::`. Missing parents are created.
+
+    DeckRenameOp:
+      allOf:
+        - $ref: '#/components/schemas/OpBase'
+        - type: object
+          required: [deck_id, name]
+          properties:
+            type: {const: deck.rename}
+            deck_id: {$ref: '#/components/schemas/AnkiId'}
+            name: {type: string}
+
+    DeckDeleteOp:
+      allOf:
+        - $ref: '#/components/schemas/OpBase'
+        - type: object
+          required: [deck_id]
+          properties:
+            type: {const: deck.delete}
+            deck_id: {$ref: '#/components/schemas/AnkiId'}
+          description: Deletes the deck with its subdecks and cards, as Anki does. The core takes a snapshot first.
+
+    CoreOp:
+      oneOf:
+        - $ref: '#/components/schemas/CardAnswerOp'
+        - $ref: '#/components/schemas/CardBuryOp'
+        - $ref: '#/components/schemas/CardSuspendOp'
+        - $ref: '#/components/schemas/CardUnsuspendOp'
+        - $ref: '#/components/schemas/CardFlagOp'
+        - $ref: '#/components/schemas/NoteAddOp'
+        - $ref: '#/components/schemas/NoteUpdateOp'
+        - $ref: '#/components/schemas/DeckCreateOp'
+        - $ref: '#/components/schemas/DeckRenameOp'
+        - $ref: '#/components/schemas/DeckDeleteOp'
+      discriminator:
+        propertyName: type
+        mapping:
+          card.answer: '#/components/schemas/CardAnswerOp'
+          card.bury: '#/components/schemas/CardBuryOp'
+          card.suspend: '#/components/schemas/CardSuspendOp'
+          card.unsuspend: '#/components/schemas/CardUnsuspendOp'
+          card.flag: '#/components/schemas/CardFlagOp'
+          note.add: '#/components/schemas/NoteAddOp'
+          note.update: '#/components/schemas/NoteUpdateOp'
+          deck.create: '#/components/schemas/DeckCreateOp'
+          deck.rename: '#/components/schemas/DeckRenameOp'
+          deck.delete: '#/components/schemas/DeckDeleteOp'
+
+    OpResult:
+      type: object
+      required: [op_id, status]
+      properties:
+        op_id: {type: string, format: uuid}
+        status:
+          type: string
+          description: |
+            `applied`: applied. `superseded`: the object changed after `at`,
+            so the change was not applied (an answer stays in the review
+            history). `rejected`: cannot be applied, the cause is in `reason`.
+            All three are final.
+          enum: [applied, superseded, rejected]
+        reason:
+          type: string
+          description: |
+            For `superseded`: `changed_later`. For `rejected`: `not_found`,
+            `unknown_field`, `invalid`, `op_id_reused`, `limit_exceeded`,
+            `already_exists` (`deck.create`, `deck.rename`: a deck with that
+            name exists).
+            The list is open.
+        note_id:
+          description: For `note.add`.
+          $ref: '#/components/schemas/AnkiId'
+        card_ids:
+          type: array
+          description: For `note.add`.
+          items: {$ref: '#/components/schemas/AnkiId'}
+        deck_id:
+          description: For `deck.create`.
+          $ref: '#/components/schemas/AnkiId'
+        before:
+          type: object
+          description: Stage 5, with `include_before`. State of the objects before the change.
+
+    OpsResponse:
+      type: object
+      required: [results]
+      properties:
+        results:
+          type: array
+          items: {$ref: '#/components/schemas/OpResult'}
+
+    Job:
+      type: object
+      description: Sketch.
+      required: [id, kind, status]
+      properties:
+        id: {type: string, format: uuid}
+        kind:
+          type: string
+          enum: [import, export, optimize, restore]
+        status:
+          type: string
+          enum: [queued, running, done, failed]
+        progress: {type: number, minimum: 0, maximum: 1}
+        error: {$ref: '#/components/schemas/Problem'}

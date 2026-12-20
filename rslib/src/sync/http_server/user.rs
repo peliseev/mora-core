@@ -20,6 +20,9 @@ pub(in crate::sync) struct User {
     pub sync_state: Option<ServerSyncState>,
     pub media: ServerMediaManager,
     pub folder: PathBuf,
+    /// Mora: when a sync request of this user last arrived, to tell a dead
+    /// sync session from a running one.
+    pub mora_last_seen: std::time::Instant,
 }
 
 impl User {

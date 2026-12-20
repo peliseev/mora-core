@@ -1,5 +1,11 @@
 # Anki
 
+> **This is mora-core, a modified version of Anki.** Branch `mora` is
+> based on Anki 26.11 and was modified for Mora starting 2026-12-20. The
+> changes are listed in [mora/README.md](mora/README.md). Like Anki, it is
+> licensed under the GNU AGPL, version 3 or later. Mora is not affiliated
+> with or endorsed by Ankitects Pty Ltd, the maker of Anki.
+
 [![Build Status](https://github.com/ankitects/anki/actions/workflows/ci.yml/badge.svg)](https://github.com/ankitects/anki/actions/workflows/ci.yml)
 [![Documentation](https://img.shields.io/badge/docs-dev--docs.ankiweb.net-blue)](https://dev-docs.ankiweb.net/en/latest/)
 [![Coverage](https://sonarcloud.io/api/project_badges/measure?project=ankitects_anki&metric=coverage)](https://sonarcloud.io/summary/new_code?id=ankitects_anki)

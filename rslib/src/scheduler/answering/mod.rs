@@ -3,6 +3,10 @@
 
 mod current;
 mod learning;
+// Mora: answering at a given moment, see mora.rs.
+mod mora;
+pub use mora::MoraAnswer;
+pub use mora::MoraAnswerOutcome;
 mod preview;
 mod relearning;
 mod review;
@@ -462,8 +466,20 @@ impl Collection {
             .unwrap_or_else(|| self.get_config_bool(BoolKey::FsrsShortTermWithStepsEnabled))
     }
 
-    fn card_state_updater(&mut self, mut card: Card) -> Result<CardStateUpdater> {
-        let timing = self.timing_today()?;
+    fn card_state_updater(&mut self, card: Card) -> Result<CardStateUpdater> {
+        self.card_state_updater_at(card, None)
+    }
+
+    /// Mora: as card_state_updater(), but as of `at` when given.
+    fn card_state_updater_at(
+        &mut self,
+        mut card: Card,
+        at: Option<TimestampSecs>,
+    ) -> Result<CardStateUpdater> {
+        let timing = match at {
+            Some(at) => self.timing_for_timestamp(at)?,
+            None => self.timing_today()?,
+        };
         let deck = self
             .storage
             .get_deck(card.deck_id)?
@@ -543,7 +559,7 @@ impl Collection {
             original_deck,
             config,
             timing,
-            now: TimestampSecs::now(),
+            now: at.unwrap_or_else(TimestampSecs::now),
             fsrs_next_states,
             desired_retention,
             fsrs_short_term_with_steps,

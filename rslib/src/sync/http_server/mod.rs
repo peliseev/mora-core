@@ -3,7 +3,9 @@
 
 mod handlers;
 mod logging;
+// Mora: operations next to Anki sync, see mora.rs.
 mod media_manager;
+pub mod mora;
 mod routes;
 mod user;
 
@@ -132,6 +134,7 @@ impl SimpleServerInner {
                             sync_state: None,
                             media,
                             folder,
+                            mora_last_seen: std::time::Instant::now(),
                         },
                     );
                     idx += 1;
@@ -168,6 +171,7 @@ impl SimpleServer {
         Span::current().record("uid", &user.name);
         Span::current().record("client", &req.client_version);
         Span::current().record("session", &req.session_key);
+        user.mora_last_seen = std::time::Instant::now();
         op(user, req)
     }
 

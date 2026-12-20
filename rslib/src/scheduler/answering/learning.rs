@@ -8,7 +8,6 @@ use super::CardStateUpdater;
 use super::RevlogEntryPartial;
 use crate::card::CardQueue;
 use crate::card::CardType;
-use crate::prelude::*;
 use crate::scheduler::states::CardState;
 use crate::scheduler::states::IntervalKind;
 use crate::scheduler::states::LearnState;
@@ -76,7 +75,9 @@ impl CardStateUpdater {
 
     /// Adds secs + fuzz to current time
     pub(super) fn fuzzed_next_learning_timestamp(&self, secs: u32) -> i32 {
-        TimestampSecs::now().0 as i32 + self.learning_ivl_with_fuzz(self.fuzz_seed, secs) as i32
+        // Mora: the updater's time (the answer's time for a late answer),
+        // equal to now on the upstream path.
+        self.now.0 as i32 + self.learning_ivl_with_fuzz(self.fuzz_seed, secs) as i32
     }
 
     /// Add up to 25% increase to seconds, but no more than 5 minutes.
