@@ -24,7 +24,11 @@ jobs:
       - name: Translations (needed by the rslib build)
         run: git submodule update --init --depth 1 ftl/core-repo ftl/qt-repo
       - name: protoc
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+        # The runner image's Microsoft apt source answers 403 and fails
+        # apt-get update; protoc comes from Ubuntu.
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
       - uses: Swatinem/rust-cache@v2
       - name: mora-core
         run: cargo test --locked -p mora-core

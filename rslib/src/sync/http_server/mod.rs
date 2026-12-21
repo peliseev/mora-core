@@ -55,6 +55,9 @@ use crate::sync::response::SyncResponse;
 
 pub struct SimpleServer {
     state: Mutex<SimpleServerInner>,
+    /// Mora: folder of users named by X-Mora-User instead of SYNC_USER*,
+    /// see mora.rs.
+    mora_users: Option<PathBuf>,
 }
 
 pub struct SimpleServerInner {
@@ -135,6 +138,7 @@ impl SimpleServerInner {
                             media,
                             folder,
                             mora_last_seen: std::time::Instant::now(),
+                            mora_last_used: std::time::Instant::now(),
                         },
                     );
                     idx += 1;
@@ -164,14 +168,18 @@ impl SimpleServer {
         F: FnOnce(&mut User, SyncRequest<I>) -> HttpResult<O>,
     {
         let mut state = self.state.lock().unwrap();
-        let user = state
-            .users
-            .get_mut(&req.sync_key)
-            .or_forbidden("invalid hkey")?;
+        let user = match &self.mora_users {
+            Some(users_dir) => mora::request_user(&mut state, users_dir)?,
+            None => state
+                .users
+                .get_mut(&req.sync_key)
+                .or_forbidden("invalid hkey")?,
+        };
         Span::current().record("uid", &user.name);
         Span::current().record("client", &req.client_version);
         Span::current().record("session", &req.session_key);
         user.mora_last_seen = std::time::Instant::now();
+        user.mora_last_used = user.mora_last_seen;
         op(user, req)
     }
 
@@ -179,6 +187,9 @@ impl SimpleServer {
         &self,
         request: HostKeyRequest,
     ) -> HttpResult<SyncResponse<HostKeyResponse>> {
+        if self.mora_users.is_some() {
+            return None.or_forbidden("sync login is served by Mora accounts");
+        }
         let state = self.state.lock().unwrap();
 
         // This control structure might seem a bit crude,
@@ -233,6 +244,7 @@ impl SimpleServer {
         let inner = SimpleServerInner::new_from_env(base_folder)?;
         Ok(SimpleServer {
             state: Mutex::new(inner),
+            mora_users: None,
         })
     }
 

@@ -4,10 +4,11 @@
 //! mora-core: the open core of Mora. A multi-tenant Anki sync server and
 //! the collection API (`/core/v1`) for the Mora gateway.
 //!
-//! This first version serves `GET /health` and enforces the service and
-//! user headers. The Anki sync routes are the stock single-user server and
-//! are mounted only when `SYNC_USER1` is set (development). Multi-tenancy
-//! and `/core/v1` come next.
+//! This version serves `GET /health`, enforces the service and user
+//! headers, and serves Anki sync (`/sync`, `/msync`) for the user in
+//! `X-Mora-User`, with collections under `<MORA_DATA>/users/<uuid>/`.
+//! With `SYNC_USER1` set (development) the sync routes are the stock Anki
+//! server with its own accounts instead. `/core/v1` comes next.
 
 use std::env;
 use std::io::Read;
@@ -19,6 +20,7 @@ use std::process;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anki::sync::http_server::mora::MORA_IDLE;
 use anki::sync::http_server::SimpleServer;
 use axum::extract::Request;
 use axum::extract::State;
@@ -86,22 +88,37 @@ fn main() {
 
 #[tokio::main]
 async fn run(config: Config) -> Result<(), String> {
-    let sync = if env::var("SYNC_USER1").is_ok() {
-        let server = SimpleServer::new(&config.data).map_err(|e| format!("{e:?}"))?;
-        Some(SimpleServer::mora_sync_router(Arc::new(server)))
+    let (server, sync) = if env::var("SYNC_USER1").is_ok() {
+        let server = Arc::new(SimpleServer::new(&config.data).map_err(|e| format!("{e:?}"))?);
+        (server.clone(), SimpleServer::mora_sync_router(server))
     } else {
-        None
+        let server = Arc::new(SimpleServer::mora_new(&config.data));
+        (server.clone(), SimpleServer::mora_user_router(server))
     };
-    let app = app(Arc::new(config.service_secret.clone()), sync);
+    tokio::spawn(close_idle(server));
+    let app = app(Arc::new(config.service_secret.clone()), Some(sync));
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("bind {addr}: {e}"))?;
     println!("mora-core {VERSION} listening on {addr}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
-        .await
-        .map_err(|e| e.to_string())
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Closes collections nobody used for MORA_IDLE, once a minute.
+async fn close_idle(server: Arc<SimpleServer>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    loop {
+        tick.tick().await;
+        let server = server.clone();
+        let _ = tokio::task::spawn_blocking(move || server.mora_close_idle(MORA_IDLE)).await;
+    }
 }
 
 /// `/health` is open; everything else needs the service and user headers.
@@ -232,10 +249,20 @@ mod test {
     type Headers<'a> = &'a [(&'a str, &'a str)];
 
     async fn serve() -> String {
+        serve_with(None).await
+    }
+
+    async fn serve_with(sync: Option<Router>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = app(Arc::new(SECRET.into()), None);
-        tokio::spawn(async move { axum::serve(listener, app).await });
+        let app = app(Arc::new(SECRET.into()), sync);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        });
         format!("http://{addr}")
     }
 
@@ -294,6 +321,59 @@ mod test {
         )
         .await;
         assert_eq!(s, 503);
+    }
+
+    // Anki behind the gateway: the user comes from X-Mora-User, the host
+    // key is not checked. Without the header the request stops at the
+    // headers check.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn anki_syncs_as_header_user() {
+        use anki::collection::CollectionBuilder;
+        use anki::prelude::DeckId;
+        use anki::sync::collection::normal::NormalSyncer;
+        use anki::sync::http_client::HttpSyncClient;
+        use anki::sync::login::SyncAuth;
+
+        let data = tempfile::tempdir().unwrap();
+        let server = Arc::new(SimpleServer::mora_new(data.path()));
+        let base = serve_with(Some(SimpleServer::mora_user_router(server))).await;
+
+        let (s, body) = get(&format!("{base}/sync/meta"), &[("x-mora-service", SECRET)]).await;
+        assert_eq!((s, body["code"].as_str().unwrap()), (401, "user_invalid"));
+
+        let client_dir = tempfile::tempdir().unwrap();
+        let mut col = CollectionBuilder::new(client_dir.path().join("collection.anki2"))
+            .build()
+            .unwrap();
+        let nt = col.get_notetype_by_name("Basic").unwrap().unwrap();
+        let mut note = nt.new_note();
+        note.set_field(0, "front").unwrap();
+        col.add_note(&mut note, DeckId(1)).unwrap();
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-mora-service", SECRET.parse().unwrap());
+        headers.insert("x-mora-user", USER.parse().unwrap());
+        let client = reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap();
+        let auth = SyncAuth {
+            hkey: "checked-by-accounts".into(),
+            endpoint: Some(format!("{base}/").parse().unwrap()),
+            io_timeout_secs: None,
+        };
+        // The server collection is new: Anki is told to make a full sync.
+        NormalSyncer::new(&mut col, HttpSyncClient::new(auth.clone(), client.clone()))
+            .sync()
+            .await
+            .unwrap();
+        col.full_upload(auth, client).await.unwrap();
+        assert!(data
+            .path()
+            .join("users")
+            .join(USER)
+            .join("collection.anki2")
+            .exists());
     }
 
     #[test]

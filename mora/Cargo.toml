@@ -20,3 +20,4 @@ tokio.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true
+tempfile.workspace = true

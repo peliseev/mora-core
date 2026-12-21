@@ -8,9 +8,21 @@
 //! aborts an Anki sync session in progress. An API operation of the core
 //! must not break a user's sync: it waits for the session to end instead,
 //! and gives up with Busy after a timeout.
+//!
+//! Users of a Mora server (`mora_new`) are named by the `X-Mora-User` header
+//! that the gateway has checked, instead of `SYNC_USER*` accounts and Anki's
+//! host key. A user's folder appears on their first request.
 
+use std::collections::hash_map::Entry;
 use std::time::Duration;
 use std::time::Instant;
+
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::middleware::Next;
+use axum::response::IntoResponse;
+use axum::response::Response;
 
 use super::*;
 use crate::collection::Collection;
@@ -20,6 +32,15 @@ use crate::collection::Collection;
 /// the same user's next sync. Anki's requests in a session follow each other
 /// within seconds.
 pub const MORA_STALE_SYNC: Duration = Duration::from_secs(120);
+
+/// A collection with no request for this long is closed. Longer than
+/// MORA_STALE_SYNC, so that no live sync session is cut.
+pub const MORA_IDLE: Duration = Duration::from_secs(300);
+
+tokio::task_local! {
+    /// X-Mora-User of the request being served, set by mora_user_router().
+    static MORA_USER: String;
+}
 
 #[derive(Debug)]
 pub enum MoraColError {
@@ -34,8 +55,21 @@ pub enum MoraColError {
 }
 
 impl SimpleServer {
+    /// A server whose users come from the `X-Mora-User` header, under
+    /// `<base_folder>/users/<uuid>/`. Serve it with mora_user_router().
+    /// Anki's own login (`hostKey`) is refused: Mora accounts serve it.
+    pub fn mora_new(base_folder: &Path) -> SimpleServer {
+        SimpleServer {
+            state: Mutex::new(SimpleServerInner {
+                users: Default::default(),
+            }),
+            mora_users: Some(base_folder.join("users")),
+        }
+    }
+
     /// Run `op` on the user's collection once no sync session is active,
-    /// waiting up to `timeout`. The session is never aborted.
+    /// waiting up to `timeout`. The session is never aborted. `hkey` is the
+    /// user's UUID on a server from mora_new().
     pub async fn mora_with_col<F, T>(
         &self,
         hkey: &str,
@@ -50,7 +84,12 @@ impl SimpleServer {
         loop {
             {
                 let mut state = self.state.lock().unwrap();
-                let user = state.users.get_mut(hkey).ok_or(MoraColError::NoUser)?;
+                let user = match &self.mora_users {
+                    Some(users_dir) => user_by_uuid(&mut state, users_dir, hkey)
+                        .map_err(|e| MoraColError::Open(format!("{e:?}")))?,
+                    None => state.users.get_mut(hkey).ok_or(MoraColError::NoUser)?,
+                };
+                user.mora_last_used = Instant::now();
                 if user.sync_state.is_some() && user.mora_last_seen.elapsed() > MORA_STALE_SYNC {
                     user.abort_stateful_sync_if_active();
                 }
@@ -70,12 +109,37 @@ impl SimpleServer {
 
     /// The Anki sync routes (`/sync`, `/msync`) of this server, for a caller
     /// that builds its own HTTP server around them.
+    /// Serve it with connect info: the client address is logged.
     pub fn mora_sync_router(server: Arc<SimpleServer>) -> Router {
         Router::new()
             .nest("/sync", collection_sync_router())
             .nest("/msync", media_sync_router())
             .with_state(server)
             .layer(DefaultBodyLimit::max(*MAXIMUM_SYNC_PAYLOAD_BYTES))
+            .layer(ClientIpSource::ConnectInfo.into_extension())
+    }
+
+    /// The sync routes of a server from mora_new(): the user is the
+    /// `X-Mora-User` header, the host key of the request is not checked.
+    /// A request without the header gets 403.
+    pub fn mora_user_router(server: Arc<SimpleServer>) -> Router {
+        Self::mora_sync_router(server).layer(middleware::from_fn(with_mora_user))
+    }
+
+    /// Close collections not used for `idle`. On a server from mora_new()
+    /// the user is dropped whole, media database included, and comes back
+    /// on their next request.
+    pub fn mora_close_idle(&self, idle: Duration) {
+        let multi_user = self.mora_users.is_some();
+        let mut state = self.state.lock().unwrap();
+        state.users.retain(|_, user| {
+            if user.mora_last_used.elapsed() < idle {
+                return true;
+            }
+            user.abort_stateful_sync_if_active();
+            user.col = None;
+            !multi_user
+        });
     }
 
     /// As make_server(), but also returns the server, so that the caller
@@ -107,6 +171,72 @@ impl SimpleServer {
         .into_future();
         Ok((addr, Box::pin(future), server))
     }
+}
+
+async fn with_mora_user(req: Request, next: Next) -> Response {
+    let user = req
+        .headers()
+        .get("x-mora-user")
+        .and_then(|v| v.to_str().ok())
+        .filter(|u| is_uuid(u))
+        .map(str::to_ascii_lowercase);
+    match user {
+        Some(user) => MORA_USER.scope(user, next.run(req)).await,
+        None => (StatusCode::FORBIDDEN, "missing X-Mora-User").into_response(),
+    }
+}
+
+/// The user named by X-Mora-User of the request being served.
+pub(super) fn request_user<'a>(
+    state: &'a mut SimpleServerInner,
+    users_dir: &Path,
+) -> HttpResult<&'a mut User> {
+    let uuid = MORA_USER
+        .try_with(Clone::clone)
+        .ok()
+        .or_forbidden("no X-Mora-User")?;
+    user_by_uuid(state, users_dir, &uuid)
+}
+
+/// The user's slot, made with their folder on first use.
+fn user_by_uuid<'a>(
+    state: &'a mut SimpleServerInner,
+    users_dir: &Path,
+    uuid: &str,
+) -> HttpResult<&'a mut User> {
+    if !is_uuid(uuid) {
+        None.or_forbidden("user is not a UUID")?;
+    }
+    match state.users.entry(uuid.to_string()) {
+        Entry::Occupied(e) => Ok(e.into_mut()),
+        Entry::Vacant(e) => {
+            let folder = users_dir.join(uuid);
+            create_dir_all(&folder).or_internal_err("create user folder")?;
+            let media = ServerMediaManager::new(&folder)?;
+            let now = Instant::now();
+            Ok(e.insert(User {
+                name: uuid.to_string(),
+                password_hash: String::new(),
+                col: None,
+                sync_state: None,
+                media,
+                folder,
+                mora_last_seen: now,
+                mora_last_used: now,
+            }))
+        }
+    }
+}
+
+/// Canonical UUID text: 8-4-4-4-12 hex digits. It names a folder, so
+/// nothing else gets through.
+fn is_uuid(s: &str) -> bool {
+    let groups: Vec<&str> = s.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 #[cfg(test)]
@@ -448,5 +578,186 @@ mod test {
             waited.load(Ordering::SeqCst)
         );
         assert!(waited.load(Ordering::SeqCst) > 0, "no op met the session");
+    }
+
+    const ALICE: &str = "0193e600-0000-7000-8000-00000000000a";
+    const BOB: &str = "0193e600-0000-7000-8000-00000000000b";
+
+    /// A server from mora_new() on a random port, behind mora_user_router().
+    async fn mora_server(dir: &Path) -> (Arc<SimpleServer>, Url) {
+        let server = Arc::new(SimpleServer::mora_new(dir));
+        let app = SimpleServer::mora_user_router(server.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        });
+        (server, Url::parse(&format!("http://{addr}/")).unwrap())
+    }
+
+    /// What the gateway passes on: the user header. The host key is the
+    /// same for everybody: the core does not check it.
+    fn as_user(endpoint: &Url, uuid: &str) -> (SyncAuth, Client) {
+        let auth = SyncAuth {
+            hkey: "checked-by-accounts".into(),
+            endpoint: Some(endpoint.clone()),
+            io_timeout_secs: None,
+        };
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-mora-user", uuid.parse().unwrap());
+        let client = Client::builder().default_headers(headers).build().unwrap();
+        (auth, client)
+    }
+
+    fn col_with_notes(dir: &Path, fronts: &[&str]) -> Collection {
+        let mut col = CollectionBuilder::new(dir.join("collection.anki2"))
+            .with_desktop_media_paths()
+            .build()
+            .unwrap();
+        let nt = col.get_notetype_by_name("Basic").unwrap().unwrap();
+        for front in fronts {
+            let mut note = nt.new_note();
+            note.set_field(0, *front).unwrap();
+            col.add_note(&mut note, DeckId(1)).unwrap();
+        }
+        col
+    }
+
+    async fn server_fronts(server: &SimpleServer, uuid: &str) -> Vec<String> {
+        let mut fronts = server
+            .mora_with_col(uuid, Duration::from_secs(5), |col| {
+                let nids = col.search_notes_unordered("")?;
+                nids.into_iter()
+                    .map(|nid| Ok(col.storage.get_note(nid)?.unwrap().fields()[0].clone()))
+                    .collect::<crate::error::Result<Vec<_>>>()
+            })
+            .await
+            .unwrap();
+        fronts.sort();
+        fronts
+    }
+
+    // Two users with the same host key sync through the header: each
+    // gets their own collection under users/<uuid>, by full and by normal
+    // sync.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn users_from_header_are_isolated() {
+        let server_dir = tempdir().unwrap();
+        let (server, endpoint) = mora_server(server_dir.path()).await;
+        let (alice_dir, bob_dir) = (tempdir().unwrap(), tempdir().unwrap());
+
+        for (uuid, dir, fronts) in [
+            (ALICE, &alice_dir, &["alice 1", "alice 2"][..]),
+            (BOB, &bob_dir, &["bob 1"][..]),
+        ] {
+            let (auth, client) = as_user(&endpoint, uuid);
+            col_with_notes(dir.path(), fronts)
+                .full_upload(auth, client)
+                .await
+                .unwrap();
+        }
+
+        // A normal sync of a new note.
+        let mut alice = col_with_notes(alice_dir.path(), &["alice 3"]);
+        let (auth, client) = as_user(&endpoint, ALICE);
+        let out = NormalSyncer::new(&mut alice, HttpSyncClient::new(auth, client))
+            .sync()
+            .await
+            .unwrap();
+        assert!(
+            !matches!(out.required, SyncActionRequired::FullSyncRequired { .. }),
+            "{out:?}"
+        );
+
+        assert_eq!(
+            server_fronts(&server, ALICE).await,
+            ["alice 1", "alice 2", "alice 3"]
+        );
+        assert_eq!(server_fronts(&server, BOB).await, ["bob 1"]);
+        for uuid in [ALICE, BOB] {
+            assert!(server_dir
+                .path()
+                .join("users")
+                .join(uuid)
+                .join("collection.anki2")
+                .exists());
+        }
+
+        // Bob on a new device gets his collection only.
+        let fresh = tempdir().unwrap();
+        let (auth, client) = as_user(&endpoint, BOB);
+        col_with_notes(fresh.path(), &[])
+            .full_download(auth, client)
+            .await
+            .unwrap();
+        let mut col = col_with_notes(fresh.path(), &[]);
+        assert_eq!(col.search_notes_unordered("").unwrap().len(), 1);
+    }
+
+    // No X-Mora-User, or one that is not a UUID: refused before a folder
+    // appears. Anki's login is refused too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn request_without_user_is_refused() {
+        let server_dir = tempdir().unwrap();
+        let (_server, endpoint) = mora_server(server_dir.path()).await;
+        let client_dir = tempdir().unwrap();
+        let mut col = col_with_notes(client_dir.path(), &[]);
+        for user in [None, Some("../etc"), Some("0193e600")] {
+            let mut headers = reqwest::header::HeaderMap::new();
+            if let Some(user) = user {
+                headers.insert("x-mora-user", user.parse().unwrap());
+            }
+            let client = Client::builder().default_headers(headers).build().unwrap();
+            let auth = SyncAuth {
+                hkey: "checked-by-accounts".into(),
+                endpoint: Some(endpoint.clone()),
+                io_timeout_secs: None,
+            };
+            let res = NormalSyncer::new(&mut col, HttpSyncClient::new(auth, client))
+                .sync()
+                .await;
+            assert!(res.is_err(), "{user:?}");
+        }
+        let resp = Client::new()
+            .post(endpoint.join("sync/meta").unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+        assert!(!server_dir.path().join("users").exists());
+
+        let (auth, client) = as_user(&endpoint, ALICE);
+        let login = crate::sync::login::sync_login(
+            "user",
+            "pass",
+            auth.endpoint.map(|u| u.to_string()),
+            client,
+        )
+        .await;
+        assert!(login.is_err());
+    }
+
+    // An idle user is dropped and comes back with their data on the next
+    // request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_user_is_closed_and_comes_back() {
+        let server_dir = tempdir().unwrap();
+        let (server, endpoint) = mora_server(server_dir.path()).await;
+        let (auth, client) = as_user(&endpoint, ALICE);
+        col_with_notes(tempdir().unwrap().path(), &["kept"])
+            .full_upload(auth, client)
+            .await
+            .unwrap();
+
+        server.mora_close_idle(MORA_IDLE);
+        assert_eq!(server.state.lock().unwrap().users.len(), 1, "not idle yet");
+        server.mora_close_idle(Duration::ZERO);
+        assert!(server.state.lock().unwrap().users.is_empty());
+
+        assert_eq!(server_fronts(&server, ALICE).await, ["kept"]);
     }
 }
