@@ -23,6 +23,9 @@ pub(in crate::sync) struct User {
     /// Mora: when a sync request of this user last arrived, to tell a dead
     /// sync session from a running one.
     pub mora_last_seen: std::time::Instant,
+    /// Mora: when a sync request or a core operation last used this user,
+    /// to close idle collections.
+    pub mora_last_used: std::time::Instant,
 }
 
 impl User {
