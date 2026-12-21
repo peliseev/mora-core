@@ -28,6 +28,15 @@ Modified for Mora, starting 2026-12-20:
   as the collection's `localOffset`.
 - `rslib/src/scheduler/queue/mod.rs`: the queue iterator is visible inside
   rslib, for the day pack.
+- `rslib/src/mora/ops.rs` (new): the op log, the single write path of the
+  API. Each op (answer, bury, suspend, flag, add or edit a note, create,
+  rename or delete a deck) runs in its own transaction and stamps the
+  object with the time of the action; an object changed after that time
+  wins. Results are kept by op id in `core.db` next to the collection,
+  attached to the collection's database and written in the same
+  transaction, so that a repeated op is not applied twice.
+- `rslib/src/scheduler/bury_and_suspend.rs`: two inner functions are
+  visible inside rslib, for the op log.
 - `rslib/src/scheduler/answering/mora.rs` (new), `answering/mod.rs`,
   `answering/learning.rs`: answering a card at a given moment. An answer
   that reaches the server late is scheduled from the time it was made, and
@@ -86,6 +95,7 @@ conventions (errors, ids, time, the op log) are in its description. Built:
 |---|---|
 | `POST`, `GET /core/v1/collection` | Create from a template, info |
 | `GET /core/v1/today` | Day pack, `?deck_id=` for one exact queue |
+| `POST /core/v1/ops` | Op log: a result per op |
 
 - A user without `users/<uuid>/collection.anki2` gets 404 on every route
   but `POST /core/v1/collection`; a read never creates the file.
@@ -106,6 +116,18 @@ Differences from the contract, until the missing piece exists:
   type, home deck name, flag), not of the `mtime` of card and deck: an
   answer moves those for the whole deck, and every card would be rendered
   again.
+- `deck.delete` takes no snapshot first: collection snapshots come with
+  backups.
+- `include_before` (stage 5) is accepted and ignored.
+
+Op log details beyond the contract:
+
+- An op whose type is unknown or whose fields do not fit its type is
+  `rejected` with reason `invalid`; the batch goes on. A batch that is not
+  an array of 1–500 objects with `op_id` (UUID), `type` and `at` is 400.
+- `note.add` refuses an empty first field or a broken cloze, as the Anki
+  editor does (`invalid`); a duplicate is added.
+- `card.unsuspend` of a card that is not suspended changes nothing.
 
 Anki sync (`/sync/*`, `/msync/*`) serves the collection of the user in
 `X-Mora-User`. The gateway checks Anki's host key and issues it on

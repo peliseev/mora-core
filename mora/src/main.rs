@@ -16,6 +16,7 @@
 
 mod api;
 mod collection;
+mod ops;
 mod problem;
 #[cfg(test)]
 mod tests;
@@ -253,7 +254,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Canonical UUID text: 8-4-4-4-12 hex digits.
-fn is_uuid(s: &str) -> bool {
+pub(crate) fn is_uuid(s: &str) -> bool {
     let groups: Vec<&str> = s.split('-').collect();
     groups.len() == 5
         && groups

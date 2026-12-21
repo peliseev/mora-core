@@ -550,6 +550,73 @@ mod test {
         assert_eq!(moved, 2 * 3600);
     }
 
+    // The op log of the API (rslib/src/mora/ops.rs) on the server
+    // collection: changes reach the client by a normal sync, with the
+    // times of the actions, and the schema is untouched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ops_reach_client_by_normal_sync() {
+        use serde_json::json;
+
+        use crate::mora::mora_time;
+
+        let ctx = Ctx::new().await;
+        let nids = ctx.uploaded(2).await;
+        let at = TimestampSecs::now().0 - 3600;
+        // Notes of uploaded() are new: an edit "now" is later than them.
+        let edited_at = TimestampSecs::now().0 + 1;
+        let server_nids = nids.clone();
+        let (scm_before, card, results) = ctx
+            .server_col(move |col| {
+                let nids = server_nids;
+                let scm = col.storage.get_collection_timestamps()?.schema_change;
+                let card = first_card(col, nids[0]);
+                let basic = col.get_notetype_by_name("Basic")?.unwrap().id;
+                let id = |n: u32| format!("0193e6a0-7c2a-7b11-9a1e-{n:012}");
+                let results = col.mora_apply_ops(&[
+                    json!({"op_id": id(1), "type": "card.answer", "at": mora_time(at),
+                           "card_id": card.0, "rating": "good", "taken_ms": 4000}),
+                    json!({"op_id": id(2), "type": "card.flag", "at": mora_time(at + 1),
+                           "card_id": card.0, "flag": 2}),
+                    json!({"op_id": id(3), "type": "note.update", "at": mora_time(edited_at),
+                           "note_id": nids[1].0, "fields": {"Back": "edited by op"}}),
+                    json!({"op_id": id(4), "type": "deck.create", "at": mora_time(at),
+                           "name": "From the app"}),
+                    json!({"op_id": id(5), "type": "note.add", "at": mora_time(at),
+                           "temp_id": "t1", "notetype_id": basic.0, "deck_id": 1,
+                           "fields": {"Front": "added by op"}}),
+                ])?;
+                Ok((scm, card, results))
+            })
+            .await;
+        for r in &results {
+            assert_eq!(r.status, "applied", "{r:?}");
+        }
+        let scm_after = ctx
+            .server_col(|col| Ok(col.storage.get_collection_timestamps()?.schema_change))
+            .await;
+        assert_eq!(scm_before, scm_after, "schema untouched");
+
+        let mut col = ctx.client_col();
+        let out = NormalSyncer::new(&mut col, ctx.client.clone())
+            .sync()
+            .await
+            .unwrap();
+        assert!(
+            !matches!(out.required, SyncActionRequired::FullSyncRequired { .. }),
+            "{out:?}"
+        );
+        let synced = col.storage.get_card(card).unwrap().unwrap();
+        assert_eq!(synced.mtime.0, at + 1);
+        assert_eq!(synced.flags, 2);
+        assert_eq!(synced.ctype, CardType::Learn);
+        let note = col.storage.get_note(nids[1]).unwrap().unwrap();
+        assert_eq!(note.fields()[1], "edited by op");
+        assert_eq!(note.mtime.0, edited_at);
+        assert!(col.storage.get_deck_id("From the app").unwrap().is_some());
+        let added = col.search_notes_unordered("front:\"added by op\"").unwrap();
+        assert_eq!(added.len(), 1);
+    }
+
     // Experiment: an operation that meets a sync session waits for its end
     // and does not abort it.
     #[tokio::test(flavor = "multi_thread")]

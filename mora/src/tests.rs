@@ -332,3 +332,93 @@ async fn damaged_collection_is_500() {
     let (s, body) = ctx.get("/core/v1/today").await;
     assert_eq!((s, body["code"].as_str()), (500, Some("internal")));
 }
+
+fn op_id(n: u32) -> String {
+    format!("0193e6a0-7c2a-7b11-9a1e-{n:012}")
+}
+
+fn hour_ago() -> String {
+    anki::mora::mora_time(TimestampSecs::now().0 - 3600)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ops_answer_with_a_result_per_op() {
+    let ctx = Ctx::new().await;
+    let (s, _) = ctx
+        .post(
+            "/core/v1/ops",
+            serde_json::json!({"ops": [{"op_id": op_id(1), "type": "card.bury",
+                "at": hour_ago(), "card_id": 1}]}),
+        )
+        .await;
+    assert_eq!(s, 404, "no collection");
+
+    let (deck_id, basic) = {
+        let mut col = ctx.col();
+        let did = col.get_or_create_normal_deck("Serbian").unwrap().id;
+        let nt = col.get_notetype_by_name("Basic").unwrap().unwrap().id;
+        (did, nt)
+    };
+    let add = serde_json::json!({"op_id": op_id(1), "type": "note.add", "at": hour_ago(),
+        "temp_id": "t1", "notetype_id": basic.0, "deck_id": deck_id.0,
+        "fields": {"Front": "hvala", "Back": "thank you"}, "tags": ["sr::A1"]});
+    let body = serde_json::json!({"ops": [
+        add.clone(),
+        {"op_id": op_id(2), "type": "deck.create", "at": hour_ago(), "name": "Serbian"},
+        {"op_id": op_id(3), "type": "card.bury", "at": hour_ago(), "card_id": 42},
+        {"op_id": op_id(4), "type": "card.unknown", "at": hour_ago()},
+    ], "include_before": false});
+    let (s, res) = ctx.post("/core/v1/ops", body.clone()).await;
+    assert_eq!(s, 200, "{res}");
+    let results = res["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0]["op_id"], op_id(1));
+    assert_eq!(results[0]["status"], "applied");
+    assert!(results[0]["note_id"].as_i64().unwrap() > 0);
+    assert_eq!(results[0]["card_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&results[1]["status"], &results[1]["reason"]),
+        (&"rejected".into(), &"already_exists".into())
+    );
+    assert_eq!(results[2]["reason"], "not_found");
+    assert_eq!(results[3]["reason"], "invalid");
+    assert!(results[0].get("reason").is_none());
+
+    // The same batch again: the same results, nothing applied twice.
+    let (s, again) = ctx.post("/core/v1/ops", body).await;
+    assert_eq!(s, 200);
+    assert_eq!(again, res);
+    let (_, pack) = ctx.get("/core/v1/today").await;
+    assert_eq!(pack["cards"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ops_batch_must_follow_the_contract() {
+    let ctx = Ctx::new().await;
+    {
+        ctx.col();
+    }
+    let op = |id: &str, at: &str| serde_json::json!({"op_id": id, "type": "card.bury", "at": at});
+    let many: Vec<Value> = (0..501).map(|n| op(&op_id(n), &hour_ago())).collect();
+    for body in [
+        serde_json::json!({}),
+        serde_json::json!({"ops": []}),
+        serde_json::json!({"ops": many}),
+        serde_json::json!({"ops": [op("not-a-uuid", &hour_ago())]}),
+        serde_json::json!({"ops": [op(&op_id(1), "yesterday")]}),
+        serde_json::json!({"ops": [op(&op_id(1), &hour_ago())], "include_before": "yes"}),
+    ] {
+        let (s, res) = ctx.post("/core/v1/ops", body.clone()).await;
+        assert_eq!(
+            (s, res["code"].as_str()),
+            (400, Some("invalid_request")),
+            "{body}"
+        );
+    }
+    let (s, _) = send(
+        ctx.request(reqwest::Method::POST, "/core/v1/ops")
+            .body("not json"),
+    )
+    .await;
+    assert_eq!(s, 400);
+}

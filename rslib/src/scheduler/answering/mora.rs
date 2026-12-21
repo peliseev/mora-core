@@ -64,17 +64,25 @@ impl Collection {
         answer: &MoraAnswer,
     ) -> Result<OpOutput<MoraAnswerOutcome>> {
         self.transact(Op::AnswerCard, |col| {
-            let card = col
-                .storage
-                .get_card(answer.card_id)?
-                .or_not_found(answer.card_id)?;
-            if card.mtime > answer.answered_at.as_secs() {
-                col.mora_add_review_only_inner(answer)?;
-                return Ok(MoraAnswerOutcome::ChangedLater);
-            }
-            col.mora_answer_card_at_inner(card, answer)?;
-            Ok(MoraAnswerOutcome::Applied)
+            col.mora_answer_card_at_undoable(answer)
         })
+    }
+
+    /// mora_answer_card_at() inside a transaction the caller opened.
+    pub(crate) fn mora_answer_card_at_undoable(
+        &mut self,
+        answer: &MoraAnswer,
+    ) -> Result<MoraAnswerOutcome> {
+        let card = self
+            .storage
+            .get_card(answer.card_id)?
+            .or_not_found(answer.card_id)?;
+        if card.mtime > answer.answered_at.as_secs() {
+            self.mora_add_review_only_inner(answer)?;
+            return Ok(MoraAnswerOutcome::ChangedLater);
+        }
+        self.mora_answer_card_at_inner(card, answer)?;
+        Ok(MoraAnswerOutcome::Applied)
     }
 
     fn mora_answer_card_at_inner(&mut self, card: Card, answer: &MoraAnswer) -> Result<()> {
