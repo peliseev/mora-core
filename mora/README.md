@@ -21,6 +21,13 @@ Modified for Mora, starting 2026-12-20:
 
 - `mora/` (new): the `mora-core` binary, its image and CI, and the API
   contract `mora/api/core-api.yaml`.
+- `rslib/src/mora/` (new), `rslib/src/lib.rs`: the domain layer of the
+  collection API (`/core/v1`) over a user's server collection: the day pack
+  (a queue per top-level deck, built as Anki builds it when the deck is
+  opened, with button intervals and FSRS state), the device's UTC offset
+  as the collection's `localOffset`.
+- `rslib/src/scheduler/queue/mod.rs`: the queue iterator is visible inside
+  rslib, for the day pack.
 - `rslib/src/scheduler/answering/mora.rs` (new), `answering/mod.rs`,
   `answering/learning.rs`: answering a card at a given moment. An answer
   that reaches the server late is scheduled from the time it was made, and
@@ -30,7 +37,8 @@ Modified for Mora, starting 2026-12-20:
 - `rslib/src/sync/http_server/mora.rs` (new), `http_server/mod.rs`: running an
   operation on a user's collection next to Anki sync. The operation waits
   for an active sync session to end instead of aborting it, and gives up
-  after a timeout.
+  after a timeout. A blocking variant for the API checks whether the
+  collection file exists: a read never creates an empty collection.
 - Same files: a server whose users are named by the `X-Mora-User` header
   instead of `SYNC_USER*` accounts. The host key of a request is not
   checked (the gateway did that), `hostKey` login is refused, a user's
@@ -66,6 +74,29 @@ Every route except `GET /health` checks the headers before anything else:
 missing or wrong `X-Mora-Service` gives 401 `service_unauthorized`, missing
 or non-UUID `X-Mora-User` gives 401 `user_invalid`. Routes of `/core/v1`
 that are not built yet answer 503 `unavailable`.
+
+## Collection API
+
+`/core/v1` by the contract [`mora/api/core-api.yaml`](api/core-api.yaml);
+conventions (errors, ids, time, the op log) are in its description. Built:
+
+| Route | |
+|---|---|
+| `POST`, `GET /core/v1/collection` | Create from a template, info |
+| `GET /core/v1/today` | Day pack, `?deck_id=` for one exact queue |
+
+- A user without `users/<uuid>/collection.anki2` gets 404 on every route
+  but `POST /core/v1/collection`; a read never creates the file.
+- An operation that meets an Anki sync session waits for it up to 10 s,
+  then 503 `collection_busy` with `Retry-After`.
+- `X-Mora-Utc-Offset` (minutes east of UTC) is stored as the collection's
+  `localOffset` before the operation; the day boundary follows it.
+- Each request is logged with its time and the gateway's `X-Request-Id`.
+
+Differences from the contract, until the missing piece exists:
+
+- Templates `intro-ru` and `intro-en` give an empty collection, like
+  `empty`: the intro deck is not made yet.
 
 Anki sync (`/sync/*`, `/msync/*`) serves the collection of the user in
 `X-Mora-User`. The gateway checks Anki's host key and issues it on

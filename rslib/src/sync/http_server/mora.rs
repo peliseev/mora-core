@@ -37,6 +37,9 @@ pub const MORA_STALE_SYNC: Duration = Duration::from_secs(120);
 /// MORA_STALE_SYNC, so that no live sync session is cut.
 pub const MORA_IDLE: Duration = Duration::from_secs(300);
 
+/// How often an operation that waits for a sync session looks again.
+const MORA_POLL: Duration = Duration::from_millis(20);
+
 tokio::task_local! {
     /// X-Mora-User of the request being served, set by mora_user_router().
     static MORA_USER: String;
@@ -52,6 +55,22 @@ pub enum MoraColError {
     Open(String),
     /// The operation itself failed.
     Op(crate::error::AnkiError),
+    /// MoraOpen::Existing: the user has no collection file.
+    NoCollection,
+    /// MoraOpen::Create: the collection file exists already.
+    Exists,
+}
+
+/// Whether an operation may create the user's collection file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoraOpen {
+    /// Open the file, creating an empty collection if there is none, as
+    /// Anki sync does.
+    Any,
+    /// Only an existing file: a read or a change of the API.
+    Existing,
+    /// Only a new file: creating the collection.
+    Create,
 }
 
 impl SimpleServer {
@@ -82,29 +101,90 @@ impl SimpleServer {
         let deadline = Instant::now() + timeout;
         let mut op = Some(op);
         loop {
-            {
-                let mut state = self.state.lock().unwrap();
-                let user = match &self.mora_users {
-                    Some(users_dir) => user_by_uuid(&mut state, users_dir, hkey)
-                        .map_err(|e| MoraColError::Open(format!("{e:?}")))?,
-                    None => state.users.get_mut(hkey).ok_or(MoraColError::NoUser)?,
-                };
-                user.mora_last_used = Instant::now();
-                if user.sync_state.is_some() && user.mora_last_seen.elapsed() > MORA_STALE_SYNC {
-                    user.abort_stateful_sync_if_active();
-                }
-                if user.sync_state.is_none() {
-                    user.ensure_col_open()
-                        .map_err(|e| MoraColError::Open(format!("{e:?}")))?;
-                    let op = op.take().unwrap();
-                    return op(user.col.as_mut().unwrap()).map_err(MoraColError::Op);
-                }
+            if let Some(out) = self.mora_try_col(hkey, MoraOpen::Any, &mut op) {
+                return out;
             }
             if Instant::now() >= deadline {
                 return Err(MoraColError::Busy);
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(MORA_POLL).await;
         }
+    }
+
+    /// As mora_with_col(), for a blocking thread (`spawn_blocking`): the
+    /// collection work itself blocks. `open` says whether the collection
+    /// file must exist or must not.
+    pub fn mora_with_col_blocking<F, T>(
+        &self,
+        hkey: &str,
+        timeout: Duration,
+        open: MoraOpen,
+        op: F,
+    ) -> Result<T, MoraColError>
+    where
+        F: FnOnce(&mut Collection) -> crate::error::Result<T>,
+    {
+        let deadline = Instant::now() + timeout;
+        let mut op = Some(op);
+        loop {
+            if let Some(out) = self.mora_try_col(hkey, open, &mut op) {
+                return out;
+            }
+            if Instant::now() >= deadline {
+                return Err(MoraColError::Busy);
+            }
+            std::thread::sleep(MORA_POLL);
+        }
+    }
+
+    /// One attempt: None while a sync session is active.
+    fn mora_try_col<F, T>(
+        &self,
+        hkey: &str,
+        open: MoraOpen,
+        op: &mut Option<F>,
+    ) -> Option<Result<T, MoraColError>>
+    where
+        F: FnOnce(&mut Collection) -> crate::error::Result<T>,
+    {
+        let mut state = self.state.lock().unwrap();
+        let user = match &self.mora_users {
+            Some(users_dir) => match user_by_uuid(&mut state, users_dir, hkey) {
+                Ok(user) => user,
+                Err(e) => return Some(Err(MoraColError::Open(format!("{e:?}")))),
+            },
+            None => match state.users.get_mut(hkey) {
+                Some(user) => user,
+                None => return Some(Err(MoraColError::NoUser)),
+            },
+        };
+        user.mora_last_used = Instant::now();
+        if user.sync_state.is_some() && user.mora_last_seen.elapsed() > MORA_STALE_SYNC {
+            user.abort_stateful_sync_if_active();
+        }
+        if user.sync_state.is_some() {
+            return None;
+        }
+        let exists = user.col.is_some() || user.folder.join("collection.anki2").exists();
+        match (open, exists) {
+            (MoraOpen::Existing, false) => return Some(Err(MoraColError::NoCollection)),
+            (MoraOpen::Create, true) => return Some(Err(MoraColError::Exists)),
+            _ => {}
+        }
+        if let Err(e) = user.ensure_col_open() {
+            return Some(Err(MoraColError::Open(format!("{e:?}"))));
+        }
+        let op = op.take().unwrap();
+        Some(op(user.col.as_mut().unwrap()).map_err(MoraColError::Op))
+    }
+
+    /// The folder of a user of a server from mora_new(): their collection
+    /// file, `media/` and `core.db`. None on a server with `SYNC_USER*`.
+    pub fn mora_user_folder(&self, uuid: &str) -> Option<PathBuf> {
+        self.mora_users
+            .as_ref()
+            .filter(|_| is_uuid(uuid))
+            .map(|dir| dir.join(uuid))
     }
 
     /// The Anki sync routes (`/sync`, `/msync`) of this server, for a caller
@@ -739,6 +819,51 @@ mod test {
         )
         .await;
         assert!(login.is_err());
+    }
+
+    // The blocking variant used by /core/v1: a read needs the file, a
+    // create needs its absence, and a sync session makes it give up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blocking_op_checks_the_file_and_waits() {
+        let server_dir = tempdir().unwrap();
+        let server = Arc::new(SimpleServer::mora_new(server_dir.path()));
+        let run = |open: MoraOpen, timeout_ms: u64| {
+            let server = server.clone();
+            tokio::task::spawn_blocking(move || {
+                server.mora_with_col_blocking(
+                    ALICE,
+                    Duration::from_millis(timeout_ms),
+                    open,
+                    |col| col.storage.get_all_card_ids(),
+                )
+            })
+        };
+        let res = run(MoraOpen::Existing, 100).await.unwrap();
+        assert!(matches!(res, Err(MoraColError::NoCollection)));
+        assert!(!server_dir
+            .path()
+            .join("users")
+            .join(ALICE)
+            .join("collection.anki2")
+            .exists());
+        assert!(run(MoraOpen::Create, 100).await.unwrap().is_ok());
+        let res = run(MoraOpen::Create, 100).await.unwrap();
+        assert!(matches!(res, Err(MoraColError::Exists)));
+        assert!(run(MoraOpen::Existing, 100).await.unwrap().is_ok());
+
+        server
+            .state
+            .lock()
+            .unwrap()
+            .users
+            .get_mut(ALICE)
+            .unwrap()
+            .start_new_sync("session")
+            .unwrap();
+        let res = run(MoraOpen::Existing, 200).await.unwrap();
+        assert!(matches!(res, Err(MoraColError::Busy)));
+        let state = server.state.lock().unwrap();
+        assert!(state.users.get(ALICE).unwrap().sync_state.is_some());
     }
 
     // An idle user is dropped and comes back with their data on the next

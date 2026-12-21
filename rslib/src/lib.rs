@@ -27,6 +27,8 @@ pub mod links;
 pub mod log;
 mod markdown;
 pub mod media;
+// Mora: the domain layer of mora-core, see mora/mod.rs.
+pub mod mora;
 pub mod notes;
 pub mod notetype;
 pub mod ops;

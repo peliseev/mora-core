@@ -4,11 +4,19 @@
 //! mora-core: the open core of Mora. A multi-tenant Anki sync server and
 //! the collection API (`/core/v1`) for the Mora gateway.
 //!
-//! This version serves `GET /health`, enforces the service and user
-//! headers, and serves Anki sync (`/sync`, `/msync`) for the user in
-//! `X-Mora-User`, with collections under `<MORA_DATA>/users/<uuid>/`.
-//! With `SYNC_USER1` set (development) the sync routes are the stock Anki
-//! server with its own accounts instead. `/core/v1` comes next.
+//! Serves `GET /health`, enforces the service and user headers, serves
+//! Anki sync (`/sync`, `/msync`) and the collection API (`/core/v1`) for
+//! the user in `X-Mora-User`, with collections under
+//! `<MORA_DATA>/users/<uuid>/`. With `SYNC_USER1` set (development) the sync
+//! routes are the stock Anki server with its own accounts instead, and
+//! `/core/v1` is off.
+
+mod api;
+mod collection;
+mod problem;
+#[cfg(test)]
+mod tests;
+mod today;
 
 use std::env;
 use std::io::Read;
@@ -19,6 +27,7 @@ use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use anki::sync::http_server::mora::MORA_IDLE;
 use anki::sync::http_server::SimpleServer;
@@ -28,12 +37,15 @@ use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::middleware::Next;
-use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::routing::get;
 use axum::Json;
 use axum::Router;
 use serde_json::json;
+
+use crate::api::Core;
+use crate::api::CoreState;
+use crate::problem::problem;
 
 /// Core tag in the public repository, set at build time.
 const VERSION: &str = match option_env!("MORA_CORE_VERSION") {
@@ -88,15 +100,22 @@ fn main() {
 
 #[tokio::main]
 async fn run(config: Config) -> Result<(), String> {
-    let (server, sync) = if env::var("SYNC_USER1").is_ok() {
+    let (server, sync, core) = if env::var("SYNC_USER1").is_ok() {
         let server = Arc::new(SimpleServer::new(&config.data).map_err(|e| format!("{e:?}"))?);
-        (server.clone(), SimpleServer::mora_sync_router(server))
+        (server.clone(), SimpleServer::mora_sync_router(server), None)
     } else {
         let server = Arc::new(SimpleServer::mora_new(&config.data));
-        (server.clone(), SimpleServer::mora_user_router(server))
+        let core = Arc::new(Core {
+            server: server.clone(),
+        });
+        (
+            server.clone(),
+            SimpleServer::mora_user_router(server),
+            Some(core),
+        )
     };
     tokio::spawn(close_idle(server));
-    let app = app(Arc::new(config.service_secret.clone()), Some(sync));
+    let app = app(Arc::new(config.service_secret.clone()), Some(sync), core);
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -122,14 +141,41 @@ async fn close_idle(server: Arc<SimpleServer>) {
 }
 
 /// `/health` is open; everything else needs the service and user headers.
-fn app(secret: Arc<String>, sync: Option<Router>) -> Router {
-    let guarded = match sync {
-        Some(sync) => sync,
-        None => Router::new(),
+fn app(secret: Arc<String>, sync: Option<Router>, core: Option<CoreState>) -> Router {
+    let mut guarded = sync.unwrap_or_default();
+    if let Some(core) = core {
+        guarded = guarded.merge(api::router(core));
     }
-    .fallback(not_implemented)
-    .layer(middleware::from_fn_with_state(secret, require_headers));
-    Router::new().route("/health", get(health)).merge(guarded)
+    let guarded = guarded
+        .fallback(not_implemented)
+        .layer(middleware::from_fn_with_state(secret, require_headers));
+    Router::new()
+        .route("/health", get(health))
+        .merge(guarded)
+        .layer(middleware::from_fn(log_request))
+}
+
+/// One line per request: method, path, status, time, `X-Request-Id` of the
+/// gateway. Anki sync requests are logged too.
+async fn log_request(req: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let request_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-")
+        .to_string();
+    let resp = next.run(req).await;
+    if path != "/health" {
+        println!(
+            "{method} {path} {} {}ms request_id={request_id}",
+            resp.status().as_u16(),
+            started.elapsed().as_millis()
+        );
+    }
+    resp
 }
 
 /// SIGINT or SIGTERM (`docker stop`; as PID 1 the process gets no default
@@ -196,15 +242,6 @@ async fn require_headers(
     next.run(req).await
 }
 
-fn problem(status: StatusCode, code: &str, title: &str) -> Response {
-    (
-        status,
-        [("content-type", "application/problem+json")],
-        json!({"code": code, "title": title, "status": status.as_u16()}).to_string(),
-    )
-        .into_response()
-}
-
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -255,7 +292,7 @@ mod test {
     async fn serve_with(sync: Option<Router>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = app(Arc::new(SECRET.into()), sync);
+        let app = app(Arc::new(SECRET.into()), sync, None);
         tokio::spawn(async move {
             axum::serve(
                 listener,
