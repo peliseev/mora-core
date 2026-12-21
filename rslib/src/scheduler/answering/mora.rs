@@ -494,7 +494,8 @@ mod test {
 
         // A different configured offset moves the server's day boundary.
         let next_day_before = server.timing_today().unwrap().next_day_at;
-        let configured = server.get_configured_utc_offset().unwrap();
+        // Unset when the client ran in UTC: the server then takes UTC.
+        let configured = server.get_configured_utc_offset().unwrap_or(0);
         server
             .set_configured_utc_offset(configured + 12 * 60)
             .unwrap();
