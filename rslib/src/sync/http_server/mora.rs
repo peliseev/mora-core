@@ -14,6 +14,8 @@
 //! host key. A user's folder appears on their first request.
 
 use std::collections::hash_map::Entry;
+use std::panic::catch_unwind;
+use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -188,7 +190,17 @@ impl SimpleServer {
         // Anki sync writes the config (localOffset, the rollover hour) past
         // this cache, and the collection stays open between requests.
         col.state.scheduler_info = None;
-        Some(op(col).map_err(MoraColError::Op))
+        // A panic would poison the lock of the whole server, for all users.
+        let out = catch_unwind(AssertUnwindSafe(|| op(col)));
+        Some(match out {
+            Ok(out) => out.map_err(MoraColError::Op),
+            Err(_) => {
+                // Whatever it left half done goes with the collection's
+                // caches and its open transaction.
+                user.col = None;
+                Err(MoraColError::Open("the operation panicked".into()))
+            }
+        })
     }
 
     /// The folder of a user of a server from mora_new(): their collection
@@ -964,6 +976,34 @@ mod test {
         assert!(matches!(res, Err(MoraColError::Busy)));
         let state = server.state.lock().unwrap();
         assert!(state.users.get(ALICE).unwrap().sync_state.is_some());
+    }
+
+    // A panic in one user's operation does not take the server down.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_panicking_op_leaves_the_server_working() {
+        let server_dir = tempdir().unwrap();
+        let server = Arc::new(SimpleServer::mora_new(server_dir.path()));
+        let run = |open: MoraOpen, panics: bool| {
+            let server = server.clone();
+            tokio::task::spawn_blocking(move || {
+                server.mora_with_col_blocking(ALICE, Duration::from_millis(100), open, move |col| {
+                    let nt = col.get_notetype_by_name("Basic")?.unwrap();
+                    let mut note = nt.new_note();
+                    note.set_field(0, "front")?;
+                    col.transact(crate::ops::Op::AddNote, |col| {
+                        col.add_note_inner(&mut note, DeckId(1))?;
+                        assert!(!panics, "expected by the test");
+                        Ok(())
+                    })?;
+                    Ok(col.storage.get_all_card_ids()?.len())
+                })
+            })
+        };
+        assert_eq!(run(MoraOpen::Create, false).await.unwrap().unwrap(), 1);
+        let res = run(MoraOpen::Existing, true).await.unwrap();
+        assert!(matches!(res, Err(MoraColError::Open(_))));
+        let res = run(MoraOpen::Existing, false).await.unwrap();
+        assert_eq!(res.unwrap(), 2, "the panicked change was rolled back");
     }
 
     // An idle user is dropped and comes back with their data on the next

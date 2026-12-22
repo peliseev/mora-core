@@ -477,7 +477,7 @@ impl Collection {
         at: Option<TimestampSecs>,
     ) -> Result<CardStateUpdater> {
         let timing = match at {
-            Some(at) => self.timing_for_timestamp(at)?,
+            Some(at) => self.mora_timing_at(at)?,
             None => self.timing_today()?,
         };
         let deck = self

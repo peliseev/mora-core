@@ -34,7 +34,9 @@ Modified for Mora, starting 2026-12-20:
   object with the time of the action; an object changed after that time
   wins. Results are kept by op id in `core.db` next to the collection,
   attached to the collection's database and written in the same
-  transaction, so that a repeated op is not applied twice.
+  transaction, so that a repeated op is not applied twice. (SQLite commits
+  the two files one after the other: a crash exactly in between can make a
+  repeat apply again.)
 - `rslib/src/scheduler/bury_and_suspend.rs`: two inner functions are
   visible inside rslib, for the op log.
 - `rslib/src/scheduler/answering/mora.rs` (new), `answering/mod.rs`,
@@ -42,14 +44,16 @@ Modified for Mora, starting 2026-12-20:
   that reaches the server late is scheduled from the time it was made, and
   the card's `mtime` is that time. An answer older than the card's last
   change loses: it goes into the review history only. An answer from an
-  earlier day does not touch today's deck counters or bury siblings.
+  earlier day does not touch today's deck counters or bury siblings. An
+  answer older than the collection counts for its first day.
 - `rslib/src/sync/http_server/mora.rs` (new), `http_server/mod.rs`: running an
   operation on a user's collection next to Anki sync. The operation waits
   for an active sync session to end instead of aborting it, and gives up
   after a timeout. A blocking variant for the API checks whether the
   collection file exists: a read never creates an empty collection. The
   day boundary is computed anew for each operation, as a sync may have
-  changed the config it comes from.
+  changed the config it comes from. A panic in an operation closes that
+  user's collection and leaves the others working.
 - Same files: a server whose users are named by the `X-Mora-User` header
   instead of `SYNC_USER*` accounts. The host key of a request is not
   checked (the gateway did that), `hostKey` login is refused, a user's
@@ -127,12 +131,16 @@ Op log details beyond the contract:
   an array of 1–500 objects with `op_id` (UUID), `type` and `at` is 400.
 - `note.add` refuses an empty first field or a broken cloze, as the Anki
   editor does (`invalid`); a duplicate is added.
-- `card.unsuspend` of a card that is not suspended changes nothing.
+- `card.unsuspend` of a card that is not suspended changes nothing, and so
+  does `card.bury` made on an earlier study day: a bury ends with its day.
 - What an answer changes besides its card (deck counters, buried siblings,
   the leech tag) gets the answer's time as `mtime` too, unless the object
   was changed later: the user's next change does not lose to it.
-- An op that rslib refuses for any reason is `rejected`. Only a database or
-  disk error fails the batch (500), and the batch can be sent again.
+- An op that rslib refuses for any reason is `rejected`, a broken database
+  constraint included. Only a database or disk error that may pass fails
+  the batch (500), and the batch can be sent again.
+- An `at` replaced by the core's time (more than a minute ahead) is never
+  earlier than the ops before it in the batch.
 - `op_id`s are kept in `core.db` without a time limit. The file stays when
   Anki uploads a whole collection over this one: a repeat of an op applied
   before that still answers `applied`.

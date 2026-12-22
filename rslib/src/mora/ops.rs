@@ -12,6 +12,9 @@
 //! collection, attached to the collection's connection, and written in the
 //! same transaction as the change. A repeat returns the first result; the
 //! same `op_id` with another body (compared without `at`) is rejected.
+//! The collection is in WAL mode, where SQLite commits the two files one
+//! after the other: a crash exactly between them keeps the change without
+//! its `op_id`, and a repeat of that op is applied again.
 //!
 //! An op that cannot be applied is `rejected`, whatever the reason: an error
 //! for the whole batch makes the caller send it again, and an op that fails
@@ -29,6 +32,8 @@ use serde_json::Value;
 
 use crate::card::CardQueue;
 use crate::decks::NativeDeckName;
+use crate::error::DbError;
+use crate::error::DbErrorKind;
 use crate::prelude::*;
 use crate::scheduler::answering::MoraAnswer;
 use crate::scheduler::answering::MoraAnswerOutcome;
@@ -137,10 +142,15 @@ impl Collection {
     /// (RFC 3339); the caller checks that much.
     pub fn mora_apply_ops(&mut self, ops: &[Value]) -> Result<Vec<MoraOpResult>> {
         self.mora_attach_core_db()?;
-        let now = TimestampMillis::now();
+        // As Anki before study: a rollover after the ops would unbury what
+        // they bury.
+        let timing = self.timing_today()?;
+        self.unbury_if_day_rolled_over(timing)?;
+        // Moves on with each `at`, see effective_at().
+        let mut now = TimestampMillis::now();
         ops.iter()
             .map(|op| {
-                let result = self.mora_apply_op(op, now);
+                let result = self.mora_apply_op(op, &mut now);
                 // Nobody undoes on the server; the steps would keep whole
                 // deleted decks in memory.
                 self.discard_undo_and_study_queues();
@@ -149,7 +159,7 @@ impl Collection {
             .collect()
     }
 
-    fn mora_apply_op(&mut self, op: &Value, now: TimestampMillis) -> Result<MoraOpResult> {
+    fn mora_apply_op(&mut self, op: &Value, now: &mut TimestampMillis) -> Result<MoraOpResult> {
         let sent_id = op["op_id"].as_str().unwrap_or_default();
         let mut result = self.mora_apply_op_once(&sent_id.to_ascii_lowercase(), op, now)?;
         result.op_id = sent_id.to_string();
@@ -160,7 +170,7 @@ impl Collection {
         &mut self,
         op_id: &str,
         op: &Value,
-        now: TimestampMillis,
+        now: &mut TimestampMillis,
     ) -> Result<MoraOpResult> {
         let body = canonical_body(op);
         if let Some((seen_body, result)) = self.mora_seen_op(op_id)? {
@@ -176,13 +186,7 @@ impl Collection {
             .map(|t| t.timestamp_millis())
             // Before 1970 there are no valid mtimes or review ids.
             .filter(|ms| *ms > 0)
-            .map(|ms| {
-                if ms > now.0 + MAX_CLOCK_AHEAD_MS {
-                    now
-                } else {
-                    TimestampMillis(ms)
-                }
-            });
+            .map(|ms| effective_at(ms, now));
         let parsed = serde_json::from_value::<RawOp>(op.clone()).ok();
         let (Some(at), Some(parsed)) = (at, parsed) else {
             return self.mora_record(op_id, &body, Outcome::rejected("invalid"));
@@ -209,8 +213,8 @@ impl Collection {
             (Ok(out), _) => return Ok(out.output),
             (Err(_), Some(reason)) => reason,
             (Err(e), None) => match e {
-                AnkiError::DbError { .. }
-                | AnkiError::FileIoError { .. }
+                AnkiError::DbError { ref source } if !fails_every_time(source) => return Err(e),
+                AnkiError::FileIoError { .. }
                 | AnkiError::Interrupted
                 | AnkiError::CollectionNotOpen => return Err(e),
                 AnkiError::NotFound { .. } => "not_found",
@@ -261,6 +265,10 @@ impl Collection {
                 let original = card.clone();
                 match op.kind.as_str() {
                     "card.bury" => {
+                        // A bury lasts until the end of its day.
+                        if at_secs < self.mora_day_start()? {
+                            return Ok(Outcome::applied());
+                        }
                         self.bury_or_suspend_cards_inner(vec![card], BuryOrSuspendMode::BuryUser)?;
                     }
                     "card.suspend" => {
@@ -372,6 +380,10 @@ impl Collection {
         if saved.fields() != original.fields() || saved.tags != original.tags {
             saved.mtime = at;
             self.storage.update_note(&saved)?;
+        } else if saved != original {
+            // The same text and tags, written differently (tag order, say):
+            // rslib saved it as a change made now.
+            self.storage.update_note(&original)?;
         }
         Ok(Outcome::applied())
     }
@@ -402,6 +414,14 @@ impl Collection {
         match self.storage.get_deck_id(name.as_native_str())? {
             Some(did) if did != original.id => return reject("already_exists"),
             _ => {}
+        }
+        for child in self.storage.child_decks(&original)? {
+            let below = &child.name.as_native_str()[original.name.as_native_str().len()..];
+            let new_name = format!("{}{below}", name.as_native_str());
+            match self.storage.get_deck_id(&new_name)? {
+                Some(did) if did != child.id => return reject("already_exists"),
+                _ => {}
+            }
         }
         let before = self.storage.get_all_decks()?;
         let mut deck = original.clone();
@@ -571,6 +591,36 @@ fn mora_deck_name(op: &RawOp) -> std::result::Result<NativeDeckName, OpError> {
         return reject("invalid");
     }
     Ok(NativeDeckName::from_human_name(name))
+}
+
+/// The time of the action, unless the device's clock is wrong. `now` is the
+/// core's time, or the latest `at` of the batch if that is ahead of it: an
+/// op whose time is replaced still comes after the ones before it.
+fn effective_at(ms: i64, now: &mut TimestampMillis) -> TimestampMillis {
+    let core_now = TimestampMillis::now().0;
+    let at = if ms > core_now + MAX_CLOCK_AHEAD_MS {
+        now.0.max(core_now)
+    } else {
+        ms
+    };
+    now.0 = now.0.max(at);
+    TimestampMillis(at)
+}
+
+/// A database error that the same op meets on each retry: a broken
+/// constraint or an unreadable row, not a locked file or a full disk.
+fn fails_every_time(e: &DbError) -> bool {
+    match e.kind {
+        DbErrorKind::Utf8 => true,
+        DbErrorKind::Other => [
+            "ConstraintViolation",
+            "FromSqlConversionFailure",
+            "InvalidColumnType",
+        ]
+        .iter()
+        .any(|name| e.info.contains(name)),
+        _ => false,
+    }
 }
 
 /// The undo kind of the op's transaction; None for an unknown type.
@@ -847,12 +897,13 @@ mod test {
         let mut ctx = Ctx::new();
         let (nid, cid) = ctx.note("Intro", "dobar dan");
         let guid = ctx.col.storage.get_note(nid).unwrap().unwrap().guid;
+        let t = ago(1);
         let res = ctx.one(
-            json!({"op_id": op_id(1), "type": "card.answer", "at": at(ago(1)),
+            json!({"op_id": op_id(1), "type": "card.answer", "at": at(t),
             "card_ref": {"note_guid": guid, "ord": 0}, "rating": "good", "taken_ms": 1}),
         );
         assert_eq!(status(&res), ("applied", None));
-        assert_eq!(ctx.card(cid).mtime.0, ago(1));
+        assert_eq!(ctx.card(cid).mtime.0, t);
         let missing = ctx.one(
             json!({"op_id": op_id(2), "type": "card.answer", "at": at(ago(1)),
             "card_ref": {"note_guid": "nope", "ord": 0}, "rating": "good", "taken_ms": 1}),
@@ -1011,10 +1062,11 @@ mod test {
         card.interval = 10;
         card.ease_factor = 2500;
         ctx.col.storage.update_card(&card).unwrap();
+        let t = ago(1);
         let res = ctx.apply(vec![
             json!({"op_id": op_id(1), "type": "card.answer", "at": at(ago(2)),
                    "card_id": cid.0, "rating": "again", "taken_ms": 1000}),
-            json!({"op_id": op_id(2), "type": "note.update", "at": at(ago(1)),
+            json!({"op_id": op_id(2), "type": "note.update", "at": at(t),
                    "note_id": nid.0, "fields": {"Back": "good day"}}),
         ]);
         assert_eq!(status(&res[0]), ("applied", None));
@@ -1022,7 +1074,7 @@ mod test {
         let note = ctx.col.storage.get_note(nid).unwrap().unwrap();
         assert_eq!(note.tags, ["leech"]);
         assert_eq!(note.fields()[1], "good day");
-        assert_eq!(note.mtime.0, ago(1));
+        assert_eq!(note.mtime.0, t);
     }
 
     #[test]
@@ -1055,7 +1107,7 @@ mod test {
             cids.push(card.id);
         }
         // An answer from today: only it buries and counts.
-        let t = TimestampSecs::now().0 - 2;
+        let t = TimestampSecs::now().0;
         let res = ctx.one(
             json!({"op_id": op_id(1), "type": "card.answer", "at": at(t),
             "card_id": cids[0].0, "rating": "good", "taken_ms": 1000}),
@@ -1108,15 +1160,86 @@ mod test {
         let did = ctx.col.get_deck_id("Serbian").unwrap().unwrap();
         let sub = ctx.col.get_deck_id("Serbian::Verbs").unwrap().unwrap();
         let mtime = |ctx: &Ctx, did| ctx.col.storage.get_deck(did).unwrap().unwrap().mtime_secs;
+        let t = ago(1);
         let rename = |n: u32, name: &str| {
-            json!({"op_id": op_id(n), "type": "deck.rename", "at": at(ago(1)),
+            json!({"op_id": op_id(n), "type": "deck.rename", "at": at(t),
                    "deck_id": did.0, "name": name})
         };
         assert_eq!(status(&ctx.one(rename(1, "Serbian"))), ("applied", None));
         assert_eq!(mtime(&ctx, did), ctx.old, "the same name changes nothing");
         assert_eq!(status(&ctx.one(rename(2, "Srpski"))), ("applied", None));
-        assert_eq!(mtime(&ctx, did).0, ago(1));
-        assert_eq!(mtime(&ctx, sub).0, ago(1));
+        assert_eq!(mtime(&ctx, did).0, t);
+        assert_eq!(mtime(&ctx, sub).0, t);
+        // `Free` exists without a parent, as after a sync: the child's new
+        // name is taken.
+        ctx.note("Free::Verbs", "z");
+        let free = ctx.col.get_deck_id("Free").unwrap().unwrap();
+        ctx.col.storage.remove_deck(free).unwrap();
+        assert_eq!(
+            status(&ctx.one(rename(3, "Free"))),
+            ("rejected", Some("already_exists"))
+        );
+    }
+
+    #[test]
+    fn a_note_update_that_changes_nothing_keeps_the_note() {
+        let mut ctx = Ctx::new();
+        let (nid, _) = ctx.note("Serbian", "dobar dan");
+        let update = |n: u32, tags: Value| {
+            json!({"op_id": op_id(n), "type": "note.update", "at": at(ago(2) + n as i64),
+                   "note_id": nid.0, "tags": tags})
+        };
+        assert_eq!(
+            status(&ctx.one(update(1, json!(["a", "b"])))),
+            ("applied", None)
+        );
+        let before = ctx.col.storage.get_note(nid).unwrap().unwrap();
+        assert_eq!(before.tags, ["a", "b"]);
+        assert_eq!(
+            status(&ctx.one(update(2, json!(["b", "a", "a"])))),
+            ("applied", None)
+        );
+        assert_eq!(ctx.col.storage.get_note(nid).unwrap().unwrap(), before);
+    }
+
+    #[test]
+    fn a_bury_lasts_until_the_end_of_its_day() {
+        let mut ctx = Ctx::new();
+        let (_, old) = ctx.note("Serbian", "buried yesterday");
+        let (_, new) = ctx.note("Serbian", "buried today");
+        let (_, late) = ctx.note("Serbian", "a late bury");
+        // The first request of the day is a batch: the rollover comes first.
+        let today = ctx.col.timing_today().unwrap().days_elapsed;
+        ctx.col
+            .bury_or_suspend_cards(&[old], BuryOrSuspendMode::BuryUser)
+            .unwrap();
+        ctx.col.set_last_unburied_day(today + 100).unwrap();
+        let bury = |n: u32, cid: CardId, t: i64| json!({"op_id": op_id(n), "type": "card.bury", "at": at(t), "card_id": cid.0});
+        let res = ctx.apply(vec![
+            bury(1, new, TimestampSecs::now().0),
+            bury(2, late, ago(24)),
+        ]);
+        for r in &res {
+            assert_eq!(status(r), ("applied", None));
+        }
+        assert_eq!(ctx.card(old).queue, CardQueue::New);
+        assert_eq!(ctx.card(new).queue, CardQueue::UserBuried);
+        assert_eq!(ctx.card(late).queue, CardQueue::New);
+        let _ = ctx.col.deck_tree(Some(TimestampSecs::now())).unwrap();
+        assert_eq!(ctx.card(new).queue, CardQueue::UserBuried);
+    }
+
+    #[test]
+    fn a_replaced_time_keeps_the_order_of_the_batch() {
+        let mut ctx = Ctx::new();
+        let (_, cid) = ctx.note("Serbian", "x");
+        let now = TimestampSecs::now().0;
+        let answer = |n: u32, t: i64| json!({"op_id": op_id(n), "type": "card.answer", "at": at(t), "card_id": cid.0, "rating": "good", "taken_ms": 1});
+        // A clock 65 s ahead: the first time is let through, the second is
+        // not.
+        let res = ctx.apply(vec![answer(1, now + 50), answer(2, now + 300)]);
+        assert_eq!(status(&res[0]), ("applied", None));
+        assert_eq!(status(&res[1]), ("applied", None));
     }
 
     #[test]
