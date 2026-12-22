@@ -2497,6 +2497,7 @@ dependencies = [
  "anki",
  "axum",
  "chrono",
+ "flate2",
  "mime_guess",
  "reqwest",
  "serde",

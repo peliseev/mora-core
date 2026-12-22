@@ -28,6 +28,7 @@ pub const USER: &str = "0193e600-0000-7000-8000-000000000001";
 pub struct Ctx {
     pub data: TempDir,
     pub base: String,
+    pub server: Arc<SimpleServer>,
     client: reqwest::Client,
 }
 
@@ -40,7 +41,7 @@ impl Ctx {
         });
         let app: Router = crate::app(
             Arc::new(SECRET.into()),
-            Some(SimpleServer::mora_user_router(server)),
+            Some(SimpleServer::mora_user_router(server.clone())),
             Some(core),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -54,6 +55,7 @@ impl Ctx {
         });
         Ctx {
             data,
+            server,
             base: format!("http://{addr}"),
             client: reqwest::Client::new(),
         }
