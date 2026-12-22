@@ -38,6 +38,9 @@ Modified for Mora, starting 2026-12-20:
   transaction, so that a repeated op is not applied twice. (SQLite commits
   the two files one after the other: a crash exactly in between can make a
   repeat apply again.)
+- `rslib/src/template.rs`, `rslib/src/notetype/render.rs`: a render may be
+  given its own text for `{{FrontSide}}`. `rslib/src/typeanswer.rs`: the
+  clean-up of the expected answer is visible inside rslib.
 - `rslib/src/scheduler/bury_and_suspend.rs`, `rslib/src/decks/name.rs`:
   three inner functions are visible inside rslib, for the op log.
 - `rslib/src/scheduler/answering/mora.rs` (new), `answering/mod.rs`,
@@ -158,9 +161,15 @@ Render details beyond the contract:
   (`latex-<hash>.png`); the core makes no images itself.
 - A card whose template fails renders the error text, as in Anki.
 - `type:ci:` (ignore case) has no field in the contract and is dropped.
-- `scripts: strip` removes `<script>`, `on*` attributes and `javascript:`
-  URLs. It is not a sanitizer: a page with someone else's deck still needs a
-  content security policy.
+- `scripts: strip` passes the HTML through an HTML parser (ammonia) and
+  keeps only elements that cannot run scripts: `<script>`, `<iframe>`,
+  `<object>`, forms and SVG animation go, and so do `on*` attributes and
+  `javascript:` URLs. `{{hint:…}}` becomes `<details>`, as it opens by a
+  script. The CSS is not touched.
+- Media names in the HTML are URL-encoded, as on the desktop
+  (`my%20image.png`); `media` has the names of the files (`my image.png`).
+- Over 32 MB of HTML in one response is 413 `too_large`: ask for fewer
+  cards.
 
 Anki sync (`/sync/*`, `/msync/*`) serves the collection of the user in
 `X-Mora-User`. The gateway checks Anki's host key and issues it on

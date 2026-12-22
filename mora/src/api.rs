@@ -127,7 +127,7 @@ impl<S: Send + Sync> FromRequest<S> for Body {
             .map(Body)
             .map_err(|e| {
                 if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                    problem::problem(e.status(), "too_large", "The body is over the limit.")
+                    problem::too_large("The body is over the limit.")
                 } else {
                     problem::invalid_request(&e.body_text())
                 }

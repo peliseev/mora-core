@@ -5,34 +5,40 @@
 //! taken out as data, so that the client brings its own player and field.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use anki_proto::card_rendering::av_tag;
 use anki_proto::card_rendering::AvTag;
-use regex::Captures;
+use percent_encoding_iri::percent_decode_str;
 use regex::Regex;
 use serde::Serialize;
 
 use super::pack::mora_css_key;
 use crate::card_rendering::extract_av_tags;
-use crate::card_rendering::strip_av_tags;
 use crate::cloze::extract_cloze_for_typing;
 use crate::latex::extract_latex;
-use crate::notetype::CardTemplate;
 use crate::notetype::NotetypeKind;
 use crate::prelude::*;
+use crate::template::RenderedNode;
+use crate::text::decode_entities;
+use crate::text::encode_iri_paths;
 use crate::text::extract_media_refs;
 use crate::text::extract_underscored_css_imports;
 use crate::text::extract_underscored_references;
 use crate::text::strip_html_for_tts;
+use crate::typeanswer::strip_expected;
 
 /// Stands for `{{FrontSide}}` while the answer is rendered. The question goes
 /// in afterwards with its `[anki:play:q:N]` markers, as in Anki: its sounds
 /// are the question's, not played again as the answer's.
 const FRONT_SIDE: &str = "\u{e000}mora-front-side\u{e000}";
 
-static FRONT_SIDE_FIELD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\{\{(?:[^{}]*:)?\s*FrontSide\s*\}\}").unwrap());
+/// Renders of one request stop at this much HTML: a note may hold inline
+/// images, and each card repeats them.
+const MAX_RENDER_BYTES: usize = 32 * 1024 * 1024;
+
 static PLAY_MARKER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[anki:play:[qa]:\d+\]").unwrap());
 static TYPE_ANSWER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[type:(.+?)\]\]").unwrap());
@@ -41,16 +47,114 @@ static TYPE_ANSWER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[type:(.+
 static NOT_A_MEDIA_FILE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:[a-z][a-z0-9+.-]*:|//|#)").unwrap());
 
-static SCRIPT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<script\b.*?(?:</script\s*>|\z)").unwrap());
-static TAG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?s)<[a-zA-Z](?:"[^"]*"|'[^']*'|[^'">])*>"#).unwrap());
-static HANDLER_ATTR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)([\s/"'])on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap()
+/// `{{hint:Field}}` as hint_filter() writes it, up to the hidden text.
+static HINT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?s)<a class=hint href="\#"\nonclick="[^"]*" draggable=false>\n(.*?)</a>\n"#,
+        r#"<div id="hint[0-9a-f]+" class=hint style="display: none">"#
+    ))
+    .unwrap()
 });
-static SCRIPT_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)(=\s*)(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*'|javascript:[^\s>]+)"#)
-        .unwrap()
+static DIV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<(/?)div\b[^>]*>?").unwrap());
+
+/// Elements added to ammonia's list. None of them runs scripts: no frames,
+/// objects, forms or SVG animation.
+const EXTRA_TAGS: &[&str] = &[
+    "address",
+    "audio",
+    "big",
+    "dir",
+    "font",
+    "legend",
+    "main",
+    "menu",
+    "picture",
+    "section",
+    "source",
+    "style",
+    "tfoot",
+    "track",
+    "video",
+    "mora-type-answer",
+    // SVG
+    "svg",
+    "circle",
+    "clipPath",
+    "defs",
+    "desc",
+    "ellipse",
+    "filter",
+    "g",
+    "image",
+    "line",
+    "linearGradient",
+    "marker",
+    "mask",
+    "path",
+    "pattern",
+    "polygon",
+    "polyline",
+    "radialGradient",
+    "rect",
+    "stop",
+    "symbol",
+    "text",
+    "textPath",
+    "tspan",
+    // MathML
+    "math",
+    "menclose",
+    "mfrac",
+    "mi",
+    "mmultiscripts",
+    "mn",
+    "mo",
+    "mover",
+    "mpadded",
+    "mphantom",
+    "mprescripts",
+    "mroot",
+    "mrow",
+    "ms",
+    "mspace",
+    "msqrt",
+    "mstyle",
+    "msub",
+    "msubsup",
+    "msup",
+    "mtable",
+    "mtd",
+    "mtext",
+    "mtr",
+    "munder",
+    "munderover",
+    "semantics",
+];
+
+/// Every attribute except `on*`: card HTML uses many, and in the elements
+/// above only the handlers and URLs (checked by ammonia) run scripts.
+static ATTRIBUTE_PREFIXES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let letters = || 'a'..='z';
+    letters()
+        .filter(|c| *c != 'o')
+        .map(String::from)
+        .chain(letters().filter(|c| *c != 'n').map(|c| format!("o{c}")))
+        .collect()
+});
+
+static WITHOUT_SCRIPTS: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
+    let mut builder = ammonia::Builder::default();
+    builder
+        .clean_content_tags(["script", "iframe", "noembed", "noframes"].into())
+        .add_tags(EXTRA_TAGS)
+        .add_generic_attribute_prefixes(ATTRIBUTE_PREFIXES.iter().map(String::as_str))
+        .add_url_schemes(&["data"])
+        .attribute_filter(|element, attribute, value| {
+            let link = attribute == "href" && element != "image";
+            (!link || !is_data_url(value)).then(|| value.into())
+        })
+        .link_rel(None);
+    builder
 });
 
 #[derive(Serialize, Debug)]
@@ -105,18 +209,31 @@ pub struct MoraRenders {
     pub missing: Vec<i64>,
 }
 
+/// Counts the HTML of a request's renders against MAX_RENDER_BYTES.
+#[derive(Default)]
+pub(crate) struct RenderBudget(usize);
+
+impl RenderBudget {
+    /// False when the limit is passed.
+    pub(crate) fn add(&mut self, render: &MoraRender) -> bool {
+        self.0 += render.question_html.len() + render.answer_html.len();
+        self.0 <= MAX_RENDER_BYTES
+    }
+}
+
 impl Collection {
     /// Renders of existing cards, in the order asked. `strip_scripts` takes
-    /// template JS out.
+    /// template JS out. None: together they are too large.
     pub fn mora_render_cards(
         &mut self,
         ids: &[CardId],
         strip_scripts: bool,
-    ) -> Result<MoraRenders> {
+    ) -> Result<Option<MoraRenders>> {
         let mut out = MoraRenders {
             renders: vec![],
             missing: vec![],
         };
+        let mut budget = RenderBudget::default();
         for &cid in ids {
             let Some(card) = self.storage.get_card(cid)? else {
                 out.missing.push(cid.0);
@@ -133,9 +250,12 @@ impl Collection {
             let mut render = self.mora_render(&note, &card, &nt, strip_scripts)?;
             render.card_id = Some(cid.0);
             render.render_key = Some(render_key);
+            if !budget.add(&render) {
+                return Ok(None);
+            }
             out.renders.push(render);
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     /// A render without `card_id` and `render_key`. A template that does not
@@ -159,9 +279,11 @@ impl Collection {
         let mut av = vec![];
         let (question, tags) = extract_av_tags(question, true, &self.tr);
         add_av(&mut av, "q", tags, "");
+        let blank = self.tr.card_templates_blank();
         let (question, _) = extract_latex(&question, nt.config.latex_svg);
         let (answer, tags) = extract_av_tags(answer, false, &self.tr);
-        add_av(&mut av, "a", tags, &question);
+        // As extract_av_tags() does for the rest of the text.
+        add_av(&mut av, "a", tags, &question.replace("[...]", &blank));
         let (answer, _) = extract_latex(&answer, nt.config.latex_svg);
         let answer = answer.replace(FRONT_SIDE, &question);
 
@@ -183,6 +305,9 @@ impl Collection {
         let question_html = finish(&question);
         let answer_html = finish(&answer);
         let media = media_files(&question_html, &answer_html, &av, &nt.config.css);
+        // As the desktop does before showing a card.
+        let question_html = encode_iri_paths(&question_html).into_owned();
+        let answer_html = encode_iri_paths(&answer_html).into_owned();
         Ok(MoraRender {
             card_id: None,
             render_key: None,
@@ -208,13 +333,30 @@ impl Collection {
             NotetypeKind::Cloze => nt.templates.first(),
         }
         .or_invalid("missing template")?;
-        let mut template: CardTemplate = template.clone();
-        template.config.a_format = FRONT_SIDE_FIELD
-            .replace_all(&template.config.a_format, FRONT_SIDE)
-            .into_owned();
-        let out = self.render_card(note, card, nt, &template, false, false)?;
-        Ok((out.question().into_owned(), out.answer().into_owned()))
+        let out = self.render_card_with_front_side(
+            note,
+            card,
+            nt,
+            template,
+            false,
+            false,
+            Some(FRONT_SIDE),
+        )?;
+        Ok((joined(&out.qnodes), joined(&out.anodes)))
     }
+}
+
+/// The text of a side. Usually one node; an empty side has none, and a card
+/// that should not exist has one more with Anki's note about it.
+fn joined(nodes: &[RenderedNode]) -> String {
+    nodes
+        .iter()
+        .map(|node| match node {
+            RenderedNode::Text { text } => text.as_str(),
+            // Only in a partial render.
+            RenderedNode::Replacement { current_text, .. } => current_text.as_str(),
+        })
+        .collect()
 }
 
 /// `front`: the question's HTML, for a TTS tag that reads `{{FrontSide}}`.
@@ -232,7 +374,12 @@ fn add_av(av: &mut Vec<MoraAv>, side: &'static str, tags: Vec<AvTag>, front: &st
                 },
                 lang: tts.lang,
                 voices: tts.voices,
-                speed: tts.speed,
+                // `speed=nan` parses, but JSON has no such number.
+                speed: if tts.speed.is_finite() {
+                    tts.speed
+                } else {
+                    1.0
+                },
             },
             // Its marker keeps the index.
             None => continue,
@@ -264,9 +411,8 @@ fn type_answer(
     } else {
         text.into()
     };
-    let expected = strip_html_for_tts(&strip_av_tags(text.as_ref()))
-        .trim()
-        .to_string();
+    // The text Anki compares the typed answer with.
+    let expected = strip_expected(&text);
     (!expected.is_empty()).then(|| MoraTypeAnswer {
         field: field.to_string(),
         expected,
@@ -274,7 +420,8 @@ fn type_answer(
     })
 }
 
-/// Files of the media folder that the render needs, its CSS included.
+/// Files of the media folder that the render needs, its CSS included: the
+/// names on disk, while the HTML has them as URLs.
 fn media_files(question: &str, answer: &str, av: &[MoraAv], css: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     let mut add = |name: Cow<str>| {
@@ -288,34 +435,94 @@ fn media_files(question: &str, answer: &str, av: &[MoraAv], css: &str) -> Vec<St
             add(file.into());
         }
     }
+    let mut srcs = HashSet::new();
     for html in [question, answer] {
         for media in extract_media_refs(html) {
-            add(media.fname_decoded);
+            // Here a `#` is part of the name: encode_iri_paths() makes it %23.
+            add(file_of_url(&media.fname_decoded).into());
+            srcs.insert(media.fname_decoded);
         }
         for name in extract_underscored_references(html) {
-            add(name.into());
+            let name = decode_entities(name);
+            if !["_blank", "_self", "_parent", "_top"].contains(&name.as_ref())
+                && !srcs.contains(&name)
+            {
+                add(file_of_url(without_fragment(&name)).into());
+            }
         }
     }
     for name in extract_underscored_css_imports(css) {
-        add(name.into());
+        add(file_of_url(without_fragment(name)).into());
     }
     out
 }
 
-/// Removes script elements, event handler attributes and `javascript:`
-/// URLs. Not a sanitizer for hostile HTML: the page that shows the render
-/// still needs a content security policy.
+/// `_icons.svg#home` is a part of a file.
+fn without_fragment(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(file, _)| file)
+}
+
+/// The file a browser asks for: cards imported from the web may have
+/// `my%20image.png` or `_script.js?v=2`.
+fn file_of_url(url: &str) -> String {
+    if NOT_A_MEDIA_FILE.is_match(url) {
+        return url.into();
+    }
+    let path = url.split_once('?').map_or(url, |(path, _)| path);
+    percent_decode_str(path).decode_utf8_lossy().into_owned()
+}
+
+fn is_data_url(url: &str) -> bool {
+    // Browsers skip these characters in a scheme.
+    let url: String = url
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .take(5)
+        .collect();
+    url.eq_ignore_ascii_case("data:")
+}
+
+/// The HTML without anything that runs scripts. It goes through an HTML
+/// parser, so a browser reads the result the way it was checked.
 fn without_scripts(html: &str) -> String {
-    let html = SCRIPT.replace_all(html, "");
-    TAG.replace_all(&html, |tag: &Captures| {
-        let mut tag = tag[0].to_string();
-        // An attribute takes the separator of the next one with it.
-        while let Cow::Owned(next) = HANDLER_ATTR.replace_all(&tag, "$1") {
-            tag = next;
+    WITHOUT_SCRIPTS
+        .clean(&hints_without_scripts(html))
+        .to_string()
+}
+
+/// `{{hint:Field}}` opens by a script. `<details>` does it without one.
+fn hints_without_scripts(html: &str) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut rest = html;
+    while let Some(caps) = HINT.captures(rest) {
+        let whole = caps.get(0).unwrap();
+        out.push_str(&rest[..whole.start()]);
+        out.push_str("<details class=hint><summary>");
+        out.push_str(&caps[1]);
+        out.push_str("</summary><div>");
+        rest = &rest[whole.end()..];
+        let closing_tag = closing_tag_of_div(rest);
+        out.push_str(&rest[..closing_tag.start]);
+        out.push_str("</div></details>");
+        rest = &rest[closing_tag.end..];
+    }
+    if out.is_empty() {
+        return html.into();
+    }
+    out.push_str(rest);
+    out.into()
+}
+
+/// The tag that closes the div whose content starts `html`.
+fn closing_tag_of_div(html: &str) -> Range<usize> {
+    let mut depth = 1;
+    for caps in DIV.captures_iter(html) {
+        depth += if caps[1].is_empty() { 1 } else { -1 };
+        if depth == 0 {
+            return caps.get(0).unwrap().range();
         }
-        SCRIPT_URL.replace_all(&tag, r#"$1"""#).into_owned()
-    })
-    .into_owned()
+    }
+    html.len()..html.len()
 }
 
 #[cfg(test)]
@@ -341,7 +548,7 @@ mod test {
         let mut nt = (*col.get_notetype_by_name(notetype).unwrap().unwrap()).clone();
         nt.templates[0].config.q_format = q.into();
         nt.templates[0].config.a_format = a.into();
-        nt.config.css = "@font-face { src: url('_font.ttf'); }".into();
+        nt.config.css = "@font-face { src: url('_font.ttf#Name'); }".into();
         col.update_notetype(&mut nt, false).unwrap();
         let mut note = nt.new_note();
         for (i, f) in fields.iter().enumerate() {
@@ -352,7 +559,10 @@ mod test {
         // Cloze cards are made in no fixed order.
         let card = col.storage.get_card_by_ordinal(note.id, 0);
         let cid = card.unwrap().unwrap().id;
-        let mut out = col.mora_render_cards(&[cid, CardId(42)], strip).unwrap();
+        let mut out = col
+            .mora_render_cards(&[cid, CardId(42)], strip)
+            .unwrap()
+            .unwrap();
         assert_eq!(out.missing, [42]);
         let render = out.renders.remove(0);
         assert_eq!(render.card_id, Some(cid.0));
@@ -470,11 +680,193 @@ mod test {
         assert!(kept.question_html.contains("onerror"));
         assert!(kept.media.contains(&"_a.js".to_string()));
         let r = render(q, "{{Back}}", &["f", "b"], true);
-        assert_eq!(
-            r.question_html,
-            "<img src=\"a.png\" ><a href=\"\">f</a> 1 on=2"
-        );
+        assert_eq!(r.question_html, "<img src=\"a.png\"><a>f</a> 1 on=2");
         assert_eq!(r.media, ["a.png", "_font.ttf"]);
+    }
+
+    #[test]
+    fn stripped_html_has_no_way_to_a_script() {
+        for html in [
+            "<scr<script></script>ipt>alert(1)</script>",
+            "<img src=x title=\"a' onerror=alert(1)>",
+            "<img src=x title='\"' onerror=alert(1) alt='\"'>",
+            "<svg/onload=alert(1)>",
+            "<svg><script>alert(1)</script></svg>",
+            "<svg><animate attributeName=href values=javascript:alert(1) /></svg>",
+            "<a href=\"&#106;avascript:alert(1)\">x</a>",
+            "<a href=\"java\tscript:alert(1)\">x</a>",
+            "<a href=\" data:text/html,<script>alert(1)</script>\">x</a>",
+            "<iframe srcdoc=\"<script>alert(1)</script>\"></iframe>",
+            "<object data=\"data:text/html,<script>alert(1)</script>\"></object>",
+            "<form action=javascript:alert(1)><button formaction=javascript:alert(1)>x</button>",
+            "<math><style><img src=x onerror=alert(1)></style></math>",
+            "<base href=\"https://x.test/\"><meta http-equiv=refresh content=\"0;url=x\">",
+        ] {
+            let out = without_scripts(html).to_lowercase();
+            // Text of a tag that was taken apart may stay, as text.
+            let tags: String = Regex::new("<[^>]*>")
+                .unwrap()
+                .find_iter(&out)
+                .map(|m| m.as_str())
+                .collect();
+            for bad in [
+                "script", "onerror", "onload", "data:", "iframe", "action", "animate", "base",
+                "meta",
+            ] {
+                assert!(!tags.contains(bad), "{html} -> {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn stripping_keeps_ordinary_html() {
+        for html in [
+            "<a href=\"https://x.test/online=1\" title=\"once = 1\">x</a>",
+            "<div class=\"card one\" id=\"qa\" style=\"color: red\" data-x=\"1\">\\(a&lt;b\\)</div>",
+            "<style>.one > b { color: red }</style><font color=\"red\">x</font>",
+            "<img src=\"data:image/png;base64,AAAA\"><audio src=\"a.mp3\" controls=\"\"></audio>",
+            "<svg viewBox=\"0 0 1 1\"><path d=\"M0 0\" opacity=\"1\"></path></svg>",
+            "<ruby>漢<rt>kan</rt></ruby>[anki:play:q:0]<mora-type-answer></mora-type-answer>",
+        ] {
+            assert_eq!(without_scripts(html), html);
+        }
+    }
+
+    #[test]
+    fn a_hint_opens_without_scripts() {
+        let fields = ["f", "<div>one</div> two"];
+        let kept = render("{{Front}}{{hint:Back}}!", "x", &fields, false);
+        assert!(kept.question_html.contains("onclick"));
+        let r = render("{{Front}}{{hint:Back}}!", "x", &fields, true);
+        assert_eq!(
+            r.question_html.replace('\n', ""),
+            "f<details class=\"hint\"><summary>Back</summary>\
+             <div><div>one</div> two</div></details>!"
+        );
+        // A closing tag too many ends the hint, not the card.
+        let r = render("{{hint:Back}}!", "x", &["f", "a</DIV >b"], true);
+        assert!(
+            r.question_html.contains("<div>a</div></details>b"),
+            "{}",
+            r.question_html
+        );
+        assert!(r.question_html.ends_with('!'));
+    }
+
+    #[test]
+    fn a_card_that_should_not_exist_says_so() {
+        let mut col = Collection::new();
+        let r = render_in(
+            &mut col,
+            "Basic",
+            "{{Front}}",
+            "{{Back}}",
+            &["f", "b"],
+            false,
+        );
+        let cid = CardId(r.card_id.unwrap());
+        let mut note = col
+            .storage
+            .get_note(col.storage.get_card(cid).unwrap().unwrap().note_id)
+            .unwrap()
+            .unwrap();
+        note.set_field(0, "").unwrap();
+        col.update_note(&mut note).unwrap();
+        let out = col.mora_render_cards(&[cid], false).unwrap().unwrap();
+        let empty = col.tr.card_template_rendering_empty_front();
+        for html in [&out.renders[0].question_html, &out.renders[0].answer_html] {
+            assert!(html.contains(empty.as_ref()), "{html}");
+        }
+        // An answer side with nothing on it.
+        let r = render("{{Front}}", "{{Back}}", &["f", ""], false);
+        assert_eq!(r.answer_html, "");
+    }
+
+    #[test]
+    fn expected_answer_is_the_text_anki_compares() {
+        let r = render(
+            "{{Front}}{{type:Back}}",
+            "x",
+            &["f", "<div>foo</div><div>bar</div>"],
+            false,
+        );
+        assert_eq!(r.type_answer.unwrap().expected, "foo bar");
+    }
+
+    #[test]
+    fn front_side_in_a_comment_or_with_other_delimiters() {
+        let r = render(
+            "{{Front}}",
+            "<!-- {{FrontSide}} -->{{Back}}",
+            &["f", "b"],
+            false,
+        );
+        assert_eq!(r.answer_html, "<!-- {{FrontSide}} -->b");
+        let r = render(
+            "{{Front}} [sound:a.mp3]",
+            "{{=<% %>=}}<%FrontSide%><%Back%>",
+            &["f", "b"],
+            false,
+        );
+        assert_eq!(r.answer_html, "f [anki:play:q:0]b");
+    }
+
+    #[test]
+    fn media_are_files_and_their_urls_are_encoded() {
+        let r = render(
+            "{{Front}}<a href=\"https://x.test\" target=\"_blank\">x</a><script src=\"_s.js?v=2\"></script>",
+            "{{Back}}",
+            &[
+                "<img src=\"what #1.png\"><img src=\"_a&amp;b.png\"><img src=\"my%20image.png\">",
+                "b",
+            ],
+            false,
+        );
+        assert_eq!(
+            r.media,
+            [
+                "what #1.png",
+                "_a&b.png",
+                "my image.png",
+                "_s.js",
+                "_font.ttf"
+            ]
+        );
+        assert!(r.question_html.contains("src=\"what%20%231.png\""));
+        assert!(r.question_html.contains("src=\"my%20image.png\""));
+        let r = render(
+            "{{Front}}<use href=\"_icons.svg#home\"/>",
+            "{{Back}}",
+            &["<img src=\"_a #1.png\">", "b"],
+            false,
+        );
+        assert_eq!(r.media, ["_a #1.png", "_icons.svg", "_font.ttf"]);
+    }
+
+    #[test]
+    fn tts_of_a_cloze_front_says_blank() {
+        let mut col = Collection::new();
+        let r = render_in(
+            &mut col,
+            "Cloze",
+            "{{cloze:Text}}",
+            "[anki:tts lang=en_US speed=nan]{{FrontSide}}[/anki:tts]{{cloze:Text}}",
+            &["{{c1::Beograd}} je grad"],
+            false,
+        );
+        let json = serde_json::to_value(&r.av).unwrap();
+        assert_eq!(json[0]["text"], "blank je grad");
+        assert_eq!(json[0]["speed"], 1.0);
+    }
+
+    #[test]
+    fn renders_have_a_size_limit() {
+        let mut col = Collection::new();
+        let big = "x".repeat(MAX_RENDER_BYTES / 7);
+        let r = render_in(&mut col, "Basic", "{{Front}}", "{{Front}}", &[&big], false);
+        let cid = CardId(r.card_id.unwrap());
+        assert!(col.mora_render_cards(&[cid; 3], false).unwrap().is_some());
+        assert!(col.mora_render_cards(&[cid; 4], false).unwrap().is_none());
     }
 
     #[test]
@@ -499,7 +891,7 @@ mod test {
             .add_or_update_notetype_with_existing_id(&nt)
             .unwrap();
         col.state.notetype_cache.clear();
-        let out = col.mora_render_cards(&[cid], false).unwrap();
+        let out = col.mora_render_cards(&[cid], false).unwrap().unwrap();
         assert!(out.renders[0].question_html.starts_with("<div>"));
         assert!(out.renders[0].question_html.len() > 20);
     }
@@ -518,9 +910,15 @@ mod test {
             }
             col.add_note(&mut note, DeckId(1)).unwrap();
             let cids = col.search_cards(note.id, SortMode::NoOrder).unwrap();
-            for r in col.mora_render_cards(&cids, false).unwrap().renders {
-                assert!(r.question_html.contains('f'), "{}: {r:?}", nt.name);
+            let out = col.mora_render_cards(&cids, false).unwrap().unwrap();
+            assert_eq!(out.renders.len(), cids.len());
+            for r in out.renders {
+                // The reversed card asks for the second field.
+                let asked = format!("f{}", r.ord.min(1));
+                assert!(r.question_html.contains(&asked), "{}: {r:?}", nt.name);
+                assert!(r.answer_html.contains("f0"), "{}: {r:?}", nt.name);
                 assert!(!r.answer_html.contains(FRONT_SIDE));
+                assert!(!r.question_html.contains("<div>"), "{}: {r:?}", nt.name);
             }
         }
     }

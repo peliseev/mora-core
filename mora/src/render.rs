@@ -66,7 +66,8 @@ pub async fn render_cards(
         .with_col(&caller.ignore_offset(), MoraOpen::Existing, move |col| {
             col.mora_render_cards(&ids, req.scripts == Scripts::Strip)
         })
-        .await?;
+        .await?
+        .ok_or_else(|| problem::too_large("The renders are over 32 MB: ask for fewer cards."))?;
     Ok(Json(renders).into_response())
 }
 
