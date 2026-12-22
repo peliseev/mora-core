@@ -147,11 +147,12 @@ impl Collection {
 
     /// The timing of a past moment. An answer may be older than the
     /// collection (the intro deck, studied before sign-up): it counts for
-    /// the collection's first day.
+    /// the collection's first day, where upstream's count of days wraps.
     pub(super) fn mora_timing_at(&mut self, at: TimestampSecs) -> Result<SchedTimingToday> {
-        let created = self.storage.creation_stamp()?;
-        let mut timing = self.timing_for_timestamp(at.max(created))?;
-        timing.now = at;
+        let mut timing = self.timing_for_timestamp(at)?;
+        if at < self.storage.creation_stamp()? {
+            timing.days_elapsed = 0;
+        }
         Ok(timing)
     }
 
@@ -515,6 +516,31 @@ mod test {
             assert!((1..=10).contains(&card.due), "{}", card.due);
             assert_eq!(col.storage.get_deck(DeckId(1)).unwrap().unwrap(), deck);
         }
+    }
+
+    // Two answers a minute apart, both before the collection existed, are of
+    // one day for FSRS too.
+    #[test]
+    fn fsrs_counts_days_before_the_collection() {
+        let stability = |days: i64| {
+            let mut col = Collection::new();
+            col.set_config_bool(crate::config::BoolKey::Fsrs, true, false)
+                .unwrap();
+            let cid = new_card(&mut col, "front");
+            let now = TimestampSecs::now();
+            if days > 0 {
+                col.storage.set_creation_stamp(now).unwrap();
+                col.state.scheduler_info = None;
+            }
+            let at = TimestampSecs(now.0 - 5 * DAY);
+            for t in [at, at.adding_secs(60)] {
+                col.mora_answer_card_at(&answer(cid, Rating::Good, t))
+                    .unwrap();
+            }
+            let card = col.storage.get_card(cid).unwrap().unwrap();
+            card.memory_state.unwrap().stability
+        };
+        assert_eq!(stability(5), stability(0));
     }
 
     // A sibling changed after the answer keeps that change.

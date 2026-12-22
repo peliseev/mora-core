@@ -416,9 +416,9 @@ impl Collection {
             _ => {}
         }
         for child in self.storage.child_decks(&original)? {
-            let below = &child.name.as_native_str()[original.name.as_native_str().len()..];
-            let new_name = format!("{}{below}", name.as_native_str());
-            match self.storage.get_deck_id(&new_name)? {
+            let mut new_name = child.name.clone();
+            new_name.reparent(&original.name, &name);
+            match self.storage.get_deck_id(new_name.as_native_str())? {
                 Some(did) if did != child.id => return reject("already_exists"),
                 _ => {}
             }
@@ -611,11 +611,14 @@ fn effective_at(ms: i64, now: &mut TimestampMillis) -> TimestampMillis {
 /// constraint or an unreadable row, not a locked file or a full disk.
 fn fails_every_time(e: &DbError) -> bool {
     match e.kind {
-        DbErrorKind::Utf8 => true,
+        DbErrorKind::Utf8 | DbErrorKind::MissingEntity => true,
         DbErrorKind::Other => [
             "ConstraintViolation",
             "FromSqlConversionFailure",
             "InvalidColumnType",
+            "InvalidType",
+            "Utf8Error",
+            "IntegralValueOutOfRange",
         ]
         .iter()
         .any(|name| e.info.contains(name)),
@@ -1150,6 +1153,23 @@ mod test {
         assert_eq!(status(&res[1]), ("applied", None));
         assert_eq!(ctx.col.storage.get_all_decks().unwrap().len(), decks);
         assert_eq!(ctx.apply(batch), res);
+    }
+
+    #[test]
+    fn an_unreadable_card_does_not_hold_the_batch() {
+        let mut ctx = Ctx::new();
+        let (_, bad) = ctx.note("Serbian", "x");
+        let (_, good) = ctx.note("Serbian", "y");
+        let flag = |n: u32, cid: CardId| json!({"op_id": op_id(n), "type": "card.flag", "at": at(ago(1)), "card_id": cid.0, "flag": 1});
+        for (n, broken) in ["ivl = -5", "queue = 42"].iter().enumerate() {
+            let n = n as u32 * 2;
+            let db = &ctx.col.storage.db;
+            db.execute(&format!("update cards set {broken} where id = ?"), [bad.0])
+                .unwrap();
+            let res = ctx.apply(vec![flag(n, bad), flag(n + 1, good)]);
+            assert_eq!(status(&res[0]), ("rejected", Some("invalid")), "{broken}");
+            assert_eq!(status(&res[1]), ("applied", None));
+        }
     }
 
     #[test]

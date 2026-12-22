@@ -82,7 +82,7 @@ impl NativeDeckName {
 
     /// Replace the old parent's name with the new parent's name in self's name,
     /// where the old parent's name is expected to be a prefix.
-    fn reparent(&mut self, old_parent: &NativeDeckName, new_parent: &NativeDeckName) {
+    pub(crate) fn reparent(&mut self, old_parent: &NativeDeckName, new_parent: &NativeDeckName) {
         self.0 = std::iter::once(new_parent.as_native_str())
             .chain(self.components().skip(old_parent.components().count()))
             .join("\x1f")

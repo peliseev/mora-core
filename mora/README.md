@@ -37,8 +37,8 @@ Modified for Mora, starting 2026-12-20:
   transaction, so that a repeated op is not applied twice. (SQLite commits
   the two files one after the other: a crash exactly in between can make a
   repeat apply again.)
-- `rslib/src/scheduler/bury_and_suspend.rs`: two inner functions are
-  visible inside rslib, for the op log.
+- `rslib/src/scheduler/bury_and_suspend.rs`, `rslib/src/decks/name.rs`:
+  three inner functions are visible inside rslib, for the op log.
 - `rslib/src/scheduler/answering/mora.rs` (new), `answering/mod.rs`,
   `answering/learning.rs`: answering a card at a given moment. An answer
   that reaches the server late is scheduled from the time it was made, and
@@ -138,7 +138,8 @@ Op log details beyond the contract:
   was changed later: the user's next change does not lose to it.
 - An op that rslib refuses for any reason is `rejected`, a broken database
   constraint included. Only a database or disk error that may pass fails
-  the batch (500), and the batch can be sent again.
+  the batch (500), and the batch can be sent again. A bug that panics in an
+  op also answers 500, on each retry: look for it in the log.
 - An `at` replaced by the core's time (more than a minute ahead) is never
   earlier than the ops before it in the batch.
 - `op_id`s are kept in `core.db` without a time limit. The file stays when
