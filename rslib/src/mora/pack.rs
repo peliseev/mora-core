@@ -358,6 +358,13 @@ impl Collection {
         Ok(mora_key("r", &serde_json::to_vec(&content)?))
     }
 
+    /// The CSS of a note type and its key; None if there is no such type.
+    pub fn mora_notetype_css(&mut self, id: NotetypeId) -> Result<Option<(String, String)>> {
+        Ok(self
+            .get_notetype(id)?
+            .map(|nt| (mora_css_key(&nt), nt.config.css.clone())))
+    }
+
     pub fn mora_note(&mut self, note: &Note) -> Result<MoraNote> {
         let nt = self
             .get_notetype(note.notetype_id)?

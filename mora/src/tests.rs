@@ -422,3 +422,97 @@ async fn ops_batch_must_follow_the_contract() {
     .await;
     assert_eq!(s, 400);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cards_render_with_css_and_media() {
+    let ctx = Ctx::new().await;
+    let cid = {
+        let mut col = ctx.col();
+        add_basic(&mut col, "Serbian", "zdravo [sound:zdravo.mp3]", "hi")
+    };
+    let (s, body) = ctx
+        .post(
+            "/core/v1/cards/render",
+            serde_json::json!({"card_ids": [cid.0, 42]}),
+        )
+        .await;
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(ids(&body["missing"]), [42]);
+    let render = &body["renders"][0];
+    assert_eq!(render["question_html"], "zdravo [anki:play:q:0]");
+    assert_eq!(render["media"], serde_json::json!(["zdravo.mp3"]));
+    let (_, pack) = ctx.get("/core/v1/today").await;
+    assert_eq!(render["render_key"], pack["cards"][0]["render_key"]);
+    for bad in [
+        serde_json::json!({}),
+        serde_json::json!({"card_ids": []}),
+        serde_json::json!({"card_ids": [0]}),
+        serde_json::json!({"card_ids": (1..=201).collect::<Vec<i64>>()}),
+        serde_json::json!({"card_ids": [1], "scripts": "maybe"}),
+    ] {
+        let (s, body) = ctx.post("/core/v1/cards/render", bad.clone()).await;
+        assert_eq!(
+            (s, body["code"].as_str()),
+            (400, Some("invalid_request")),
+            "{bad}"
+        );
+    }
+
+    let css = format!("/core/v1/notetypes/{}/css", render["notetype_id"]);
+    let key = format!("\"{}\"", render["css_key"].as_str().unwrap());
+    check_cached(&ctx, &css, &key, "text/css; charset=utf-8").await;
+    let (s, _) = ctx.get("/core/v1/notetypes/42/css").await;
+    assert_eq!(s, 404);
+    let (s, body) = ctx.get("/core/v1/notetypes/abc/css").await;
+    assert_eq!((s, body["code"].as_str()), (404, Some("not_found")));
+
+    let media = ctx.user_dir().join("media");
+    std::fs::create_dir_all(&media).unwrap();
+    std::fs::write(media.join("zdravo.mp3"), b"mp3").unwrap();
+    std::fs::write(media.join("\u{10d}aj \u{26}.png"), b"png").unwrap();
+    let mp3 = format!("\"{}\"", anki::mora::mora_sha1_hex(b"mp3"));
+    check_cached(&ctx, "/core/v1/media/zdravo.mp3", &mp3, "audio/mpeg").await;
+    let png = format!("\"{}\"", anki::mora::mora_sha1_hex(b"png"));
+    let encoded = "/core/v1/media/%C4%8Daj%20%26.png";
+    check_cached(&ctx, encoded, &png, "image/png").await;
+    for name in [
+        "none.mp3",
+        "..%2Fcollection.anki2",
+        "..%5Ccollection.anki2",
+        "%2Fetc%2Fpasswd",
+        "%FF",
+    ] {
+        let (s, body) = ctx.get(&format!("/core/v1/media/{name}")).await;
+        assert_eq!(
+            (s, body["code"].as_str()),
+            (404, Some("not_found")),
+            "{name}"
+        );
+    }
+}
+
+async fn check_cached(ctx: &Ctx, path: &str, tag: &str, content_type: &str) {
+    let get = || ctx.request(reqwest::Method::GET, path);
+    let resp = get().send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "{path}");
+    assert_eq!(resp.headers()["etag"], tag);
+    assert_eq!(resp.headers()["content-type"], content_type);
+    for header in [tag.to_string(), format!("\"x\", W/{tag}")] {
+        let resp = get().header("if-none-match", header).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 304);
+        assert_eq!(resp.headers()["etag"], tag);
+        assert!(resp.bytes().await.unwrap().is_empty());
+    }
+    let resp = get().header("if-none-match", "\"x\"").send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_over_the_limit_is_413() {
+    let ctx = Ctx::new().await;
+    let big = "x".repeat(9 * 1024 * 1024);
+    let (s, body) = ctx
+        .post("/core/v1/ops", serde_json::json!({"ops": [big]}))
+        .await;
+    assert_eq!((s, body["code"].as_str()), (413, Some("too_large")));
+}

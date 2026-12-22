@@ -18,6 +18,7 @@ mod api;
 mod collection;
 mod ops;
 mod problem;
+mod render;
 #[cfg(test)]
 mod tests;
 mod today;

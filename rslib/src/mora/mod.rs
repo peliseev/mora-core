@@ -9,10 +9,15 @@
 
 pub mod ops;
 pub mod pack;
+pub mod render;
+
+use std::path::Path;
+use std::path::PathBuf;
 
 use chrono::DateTime;
 use chrono::SecondsFormat;
 
+use crate::media::files::normalize_filename;
 use crate::media::files::sha1_of_data;
 use crate::prelude::*;
 
@@ -60,8 +65,40 @@ pub fn mora_sha1_hex(data: &[u8]) -> String {
     hex::encode(sha1_of_data(data))
 }
 
+/// The file `name` of a media folder, or None if `name` is not one Anki
+/// would store: empty, with a path in it, not NFC.
+pub fn mora_media_path(folder: &Path, name: &str) -> Option<PathBuf> {
+    let valid = !name.is_empty() && normalize_filename(name) == name;
+    valid.then(|| folder.join(name))
+}
+
 /// A short opaque key that changes with `data`: `<prefix>_<16 hex digits>`.
 pub fn mora_key(prefix: &str, data: &[u8]) -> String {
     let digest = sha1_of_data(data);
     format!("{prefix}_{}", hex::encode(&digest[..8]))
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn media_path_stays_in_the_folder() {
+        let folder = Path::new("/media");
+        for name in ["a.mp3", "_font.ttf", "\u{10d}aj & co.png"] {
+            assert_eq!(mora_media_path(folder, name), Some(folder.join(name)));
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            "../a",
+            "/etc/passwd",
+            "a\\b",
+            "a\0b",
+            "c\u{30c}",
+        ] {
+            assert_eq!(mora_media_path(folder, name), None, "{name:?}");
+        }
+    }
 }

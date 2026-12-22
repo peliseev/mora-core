@@ -25,7 +25,8 @@ Modified for Mora, starting 2026-12-20:
   collection API (`/core/v1`) over a user's server collection: the day pack
   (a queue per top-level deck, built as Anki builds it when the deck is
   opened, with button intervals and FSRS state), the device's UTC offset
-  as the collection's `localOffset`.
+  as the collection's `localOffset`, and card renders (`render.rs`) with
+  sound and the type-in answer taken out of the HTML.
 - `rslib/src/scheduler/queue/mod.rs`: the queue iterator is visible inside
   rslib, for the day pack.
 - `rslib/src/mora/ops.rs` (new): the op log, the single write path of the
@@ -99,6 +100,8 @@ conventions (errors, ids, time, the op log) are in its description. Built:
 |---|---|
 | `POST`, `GET /core/v1/collection` | Create from a template, info |
 | `GET /core/v1/today` | Day pack, `?deck_id=` for one exact queue |
+| `POST /core/v1/cards/render` | HTML of up to 200 cards |
+| `GET /core/v1/notetypes/{id}/css`, `GET /core/v1/media/{name}` | What a render refers to, with `ETag` |
 | `POST /core/v1/ops` | Op log: a result per op |
 
 - A user without `users/<uuid>/collection.anki2` gets 404 on every route
@@ -145,6 +148,19 @@ Op log details beyond the contract:
 - `op_id`s are kept in `core.db` without a time limit. The file stays when
   Anki uploads a whole collection over this one: a repeat of an op applied
   before that still answers `applied`.
+
+Render details beyond the contract:
+
+- `{{FrontSide}}` on the answer keeps the question's `[anki:play:q:N]`
+  markers, as in Anki: a sound of the question is listed once, with side `q`.
+- `media` also lists files the note type's CSS refers to (`_font.ttf`).
+- `[latex]` becomes the image Anki makes on the desktop
+  (`latex-<hash>.png`); the core makes no images itself.
+- A card whose template fails renders the error text, as in Anki.
+- `type:ci:` (ignore case) has no field in the contract and is dropped.
+- `scripts: strip` removes `<script>`, `on*` attributes and `javascript:`
+  URLs. It is not a sanitizer: a page with someone else's deck still needs a
+  content security policy.
 
 Anki sync (`/sync/*`, `/msync/*`) serves the collection of the user in
 `X-Mora-User`. The gateway checks Anki's host key and issues it on
