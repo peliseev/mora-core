@@ -64,22 +64,30 @@ impl Collection {
         answer: &MoraAnswer,
     ) -> Result<OpOutput<MoraAnswerOutcome>> {
         self.transact(Op::AnswerCard, |col| {
-            let card = col
-                .storage
-                .get_card(answer.card_id)?
-                .or_not_found(answer.card_id)?;
-            if card.mtime > answer.answered_at.as_secs() {
-                col.mora_add_review_only_inner(answer)?;
-                return Ok(MoraAnswerOutcome::ChangedLater);
-            }
-            col.mora_answer_card_at_inner(card, answer)?;
-            Ok(MoraAnswerOutcome::Applied)
+            col.mora_answer_card_at_undoable(answer)
         })
+    }
+
+    /// mora_answer_card_at() inside a transaction the caller opened.
+    pub(crate) fn mora_answer_card_at_undoable(
+        &mut self,
+        answer: &MoraAnswer,
+    ) -> Result<MoraAnswerOutcome> {
+        let card = self
+            .storage
+            .get_card(answer.card_id)?
+            .or_not_found(answer.card_id)?;
+        if card.mtime > answer.answered_at.as_secs() {
+            self.mora_add_review_only_inner(answer)?;
+            return Ok(MoraAnswerOutcome::ChangedLater);
+        }
+        self.mora_answer_card_at_inner(card, answer)?;
+        Ok(MoraAnswerOutcome::Applied)
     }
 
     fn mora_answer_card_at_inner(&mut self, card: Card, answer: &MoraAnswer) -> Result<()> {
         let at = answer.answered_at.as_secs();
-        let today = self.timing_today()?.days_elapsed;
+        let day_start = self.mora_day_start()?;
         let original = card.clone();
         let usn = self.usn()?;
 
@@ -94,9 +102,16 @@ impl Collection {
         // Today's counters and burying belong to today's study. An answer
         // from an earlier day must not reset the deck's day or hide
         // siblings for the rest of today.
-        if updater.timing.days_elapsed >= today {
+        if at >= day_start {
+            let deck = updater.deck.clone();
+            let mut decks = self.storage.parent_decks(&deck)?;
+            decks.push(deck);
             self.update_deck_stats_from_answer(usn, &card_answer, &updater, original.queue)?;
+            self.mora_stamp_decks(&decks, at)?;
+
+            let siblings = self.storage.all_cards_of_note(original.note_id)?;
             self.maybe_bury_siblings(&original, &updater.config)?;
+            self.mora_stamp_buried(&siblings, at)?;
         }
 
         let mut card = updater.into_card();
@@ -110,10 +125,73 @@ impl Collection {
         self.storage.update_card(&card)?;
 
         if next.leeched() {
+            let before = self.storage.get_note(card.note_id)?;
             self.add_leech_tag(card.note_id)?;
+            let saved = self.storage.get_note(card.note_id)?;
+            if let (Some(before), Some(mut saved)) = (before, saved) {
+                if saved.tags != before.tags {
+                    saved.mtime = before.mtime.max(at);
+                    self.storage.update_note(&saved)?;
+                }
+            }
         }
         // Queues built before this answer are stale.
         self.clear_study_queues();
+        Ok(())
+    }
+
+    /// When the current study day began.
+    pub(crate) fn mora_day_start(&mut self) -> Result<TimestampSecs> {
+        Ok(self.timing_today()?.next_day_at.adding_secs(-86_400))
+    }
+
+    /// The timing of a past moment. An answer may be older than the
+    /// collection (the intro deck, studied before sign-up): it counts for
+    /// the collection's first day, where upstream's count of days wraps.
+    pub(super) fn mora_timing_at(&mut self, at: TimestampSecs) -> Result<SchedTimingToday> {
+        let mut timing = self.timing_for_timestamp(at)?;
+        if at < self.storage.creation_stamp()? {
+            timing.days_elapsed = 0;
+        }
+        Ok(timing)
+    }
+
+    // What an answer changes besides its card (deck counters, buried
+    // siblings, the leech tag) upstream stamps with the current time. A
+    // change the user made after the answer, but which arrives with it or
+    // later, would then lose to it. These get the answer's time instead, and
+    // never one earlier than they had.
+
+    /// `before`: the decks as they were before a change at `at`.
+    pub(crate) fn mora_stamp_decks(&mut self, before: &[Deck], at: TimestampSecs) -> Result<()> {
+        for old in before {
+            if let Some(mut saved) = self.storage.get_deck(old.id)? {
+                if saved != *old {
+                    saved.mtime_secs = old.mtime_secs.max(at);
+                    self.storage.update_deck(&saved)?;
+                    self.state.deck_cache.remove(&old.id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `before`: the note's cards as they were before sibling burying. A
+    /// card changed after the answer is put back: that change is the later
+    /// one.
+    fn mora_stamp_buried(&mut self, before: &[Card], at: TimestampSecs) -> Result<()> {
+        for old in before {
+            if let Some(mut saved) = self.storage.get_card(old.id)? {
+                if saved != *old {
+                    if old.mtime > at {
+                        saved = old.clone();
+                    } else {
+                        saved.mtime = at;
+                    }
+                    self.storage.update_card(&saved)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -195,6 +273,7 @@ mod test {
     use super::*;
     use crate::card::CardQueue;
     use crate::collection::CollectionBuilder;
+    use crate::deckconfig::DeckConfigId;
 
     const HOUR: i64 = 3600;
     const DAY: i64 = 24 * HOUR;
@@ -408,6 +487,92 @@ mod test {
             .unwrap();
         let deck = col.storage.get_deck(DeckId(1)).unwrap().unwrap();
         assert_eq!(today_stats, format!("{:?}", deck.common));
+    }
+
+    // An answer made before the collection existed (the intro deck) counts
+    // for its first day, and today's counters stay.
+    #[test]
+    fn answer_older_than_the_collection() {
+        for days in [1, 2, 40] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut col = CollectionBuilder::new(dir.path().join("collection.anki2"))
+                .set_server(true)
+                .build()
+                .unwrap();
+            let nt = col.get_notetype_by_name("Basic").unwrap().unwrap();
+            let mut note = nt.new_note();
+            note.set_field(0, "front").unwrap();
+            col.add_note(&mut note, DeckId(1)).unwrap();
+            let mut card = col.storage.all_cards_of_note(note.id).unwrap().remove(0);
+            card.mtime = TimestampSecs(TimestampSecs::now().0 - 100 * DAY);
+            col.storage.update_card(&card).unwrap();
+            let deck = col.storage.get_deck(DeckId(1)).unwrap().unwrap();
+
+            let at = TimestampSecs(TimestampSecs::now().0 - days * DAY);
+            col.mora_answer_card_at(&answer(card.id, Rating::Easy, at))
+                .unwrap();
+            let card = col.storage.get_card(card.id).unwrap().unwrap();
+            assert_eq!(card.queue, CardQueue::Review);
+            assert!((1..=10).contains(&card.due), "{}", card.due);
+            assert_eq!(col.storage.get_deck(DeckId(1)).unwrap().unwrap(), deck);
+        }
+    }
+
+    // Two answers a minute apart, both before the collection existed, are of
+    // one day for FSRS too.
+    #[test]
+    fn fsrs_counts_days_before_the_collection() {
+        let stability = |days: i64| {
+            let mut col = Collection::new();
+            col.set_config_bool(crate::config::BoolKey::Fsrs, true, false)
+                .unwrap();
+            let cid = new_card(&mut col, "front");
+            let now = TimestampSecs::now();
+            if days > 0 {
+                col.storage.set_creation_stamp(now).unwrap();
+                col.state.scheduler_info = None;
+            }
+            let at = TimestampSecs(now.0 - 5 * DAY);
+            for t in [at, at.adding_secs(60)] {
+                col.mora_answer_card_at(&answer(cid, Rating::Good, t))
+                    .unwrap();
+            }
+            let card = col.storage.get_card(cid).unwrap().unwrap();
+            card.memory_state.unwrap().stability
+        };
+        assert_eq!(stability(5), stability(0));
+    }
+
+    // A sibling changed after the answer keeps that change.
+    #[test]
+    fn late_answer_does_not_bury_a_sibling_changed_later() {
+        let mut col = Collection::new();
+        let mut conf = col
+            .storage
+            .get_deck_config(DeckConfigId(1))
+            .unwrap()
+            .unwrap();
+        conf.inner.bury_new = true;
+        col.storage.update_deck_conf(&conf).unwrap();
+        let nt = col
+            .get_notetype_by_name("Basic (and reversed card)")
+            .unwrap()
+            .unwrap();
+        let mut note = nt.new_note();
+        note.set_field(0, "a").unwrap();
+        note.set_field(1, "b").unwrap();
+        col.add_note(&mut note, DeckId(1)).unwrap();
+        let mut cards = col.storage.all_cards_of_note(note.id).unwrap();
+        let now = TimestampSecs::now();
+        cards[0].mtime = TimestampSecs(now.0 - 30 * DAY);
+        cards[1].mtime = now.adding_secs(10);
+        for card in &cards {
+            col.storage.update_card(card).unwrap();
+        }
+        col.mora_answer_card_at(&answer(cards[0].id, Rating::Good, now))
+            .unwrap();
+        let sibling = col.storage.get_card(cards[1].id).unwrap().unwrap();
+        assert_eq!(sibling, cards[1]);
     }
 
     // A late answer keeps its own time in the history even when newer

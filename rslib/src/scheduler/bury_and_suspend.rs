@@ -50,7 +50,8 @@ impl Collection {
     }
 
     /// Unsuspend/unbury cards. Marks the cards as modified.
-    fn unsuspend_or_unbury_searched_cards(&mut self, cards: Vec<Card>) -> Result<()> {
+    // Mora: pub(crate) for the op log (rslib/src/mora/ops.rs).
+    pub(crate) fn unsuspend_or_unbury_searched_cards(&mut self, cards: Vec<Card>) -> Result<()> {
         let usn = self.usn()?;
         for original in cards {
             let mut card = original.clone();
@@ -82,7 +83,8 @@ impl Collection {
     }
 
     /// Marks the cards as modified.
-    fn bury_or_suspend_cards_inner(
+    // Mora: pub(crate) for the op log (rslib/src/mora/ops.rs).
+    pub(crate) fn bury_or_suspend_cards_inner(
         &mut self,
         cards: Vec<Card>,
         mode: BuryOrSuspendMode,

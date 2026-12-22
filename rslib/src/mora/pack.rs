@@ -22,6 +22,7 @@ use crate::deckconfig::DeckConfig;
 use crate::notetype::NotetypeKind;
 use crate::prelude::*;
 use crate::scheduler::states::CardState;
+use crate::scheduler::states::FilteredState;
 use crate::scheduler::states::NormalState;
 use crate::scheduler::states::SchedulingStates;
 
@@ -295,6 +296,13 @@ impl Collection {
             CardQueue::Review => "review",
             _ if card.ctype == CardType::Relearn => "relearning",
             _ => "learning",
+        };
+        // A filtered deck that reschedules keeps the learning steps.
+        let current = match current {
+            CardState::Filtered(FilteredState::Rescheduling(r)) => {
+                CardState::Normal(r.original_state)
+            }
+            other => other,
         };
         let remaining_steps = match current {
             CardState::Normal(NormalState::Learning(l)) => Some(l.remaining_steps),

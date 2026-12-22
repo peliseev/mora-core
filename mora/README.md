@@ -28,19 +28,32 @@ Modified for Mora, starting 2026-12-20:
   as the collection's `localOffset`.
 - `rslib/src/scheduler/queue/mod.rs`: the queue iterator is visible inside
   rslib, for the day pack.
+- `rslib/src/mora/ops.rs` (new): the op log, the single write path of the
+  API. Each op (answer, bury, suspend, flag, add or edit a note, create,
+  rename or delete a deck) runs in its own transaction and stamps the
+  object with the time of the action; an object changed after that time
+  wins. Results are kept by op id in `core.db` next to the collection,
+  attached to the collection's database and written in the same
+  transaction, so that a repeated op is not applied twice. (SQLite commits
+  the two files one after the other: a crash exactly in between can make a
+  repeat apply again.)
+- `rslib/src/scheduler/bury_and_suspend.rs`, `rslib/src/decks/name.rs`:
+  three inner functions are visible inside rslib, for the op log.
 - `rslib/src/scheduler/answering/mora.rs` (new), `answering/mod.rs`,
   `answering/learning.rs`: answering a card at a given moment. An answer
   that reaches the server late is scheduled from the time it was made, and
   the card's `mtime` is that time. An answer older than the card's last
   change loses: it goes into the review history only. An answer from an
-  earlier day does not touch today's deck counters or bury siblings.
+  earlier day does not touch today's deck counters or bury siblings. An
+  answer older than the collection counts for its first day.
 - `rslib/src/sync/http_server/mora.rs` (new), `http_server/mod.rs`: running an
   operation on a user's collection next to Anki sync. The operation waits
   for an active sync session to end instead of aborting it, and gives up
   after a timeout. A blocking variant for the API checks whether the
   collection file exists: a read never creates an empty collection. The
   day boundary is computed anew for each operation, as a sync may have
-  changed the config it comes from.
+  changed the config it comes from. A panic in an operation closes that
+  user's collection and leaves the others working.
 - Same files: a server whose users are named by the `X-Mora-User` header
   instead of `SYNC_USER*` accounts. The host key of a request is not
   checked (the gateway did that), `hostKey` login is refused, a user's
@@ -86,6 +99,7 @@ conventions (errors, ids, time, the op log) are in its description. Built:
 |---|---|
 | `POST`, `GET /core/v1/collection` | Create from a template, info |
 | `GET /core/v1/today` | Day pack, `?deck_id=` for one exact queue |
+| `POST /core/v1/ops` | Op log: a result per op |
 
 - A user without `users/<uuid>/collection.anki2` gets 404 on every route
   but `POST /core/v1/collection`; a read never creates the file.
@@ -106,6 +120,31 @@ Differences from the contract, until the missing piece exists:
   type, home deck name, flag), not of the `mtime` of card and deck: an
   answer moves those for the whole deck, and every card would be rendered
   again.
+- `deck.delete` takes no snapshot first: collection snapshots come with
+  backups.
+- `include_before` (stage 5) is accepted and ignored.
+
+Op log details beyond the contract:
+
+- An op whose type is unknown or whose fields do not fit its type is
+  `rejected` with reason `invalid`; the batch goes on. A batch that is not
+  an array of 1–500 objects with `op_id` (UUID), `type` and `at` is 400.
+- `note.add` refuses an empty first field or a broken cloze, as the Anki
+  editor does (`invalid`); a duplicate is added.
+- `card.unsuspend` of a card that is not suspended changes nothing, and so
+  does `card.bury` made on an earlier study day: a bury ends with its day.
+- What an answer changes besides its card (deck counters, buried siblings,
+  the leech tag) gets the answer's time as `mtime` too, unless the object
+  was changed later: the user's next change does not lose to it.
+- An op that rslib refuses for any reason is `rejected`, a broken database
+  constraint included. Only a database or disk error that may pass fails
+  the batch (500), and the batch can be sent again. A bug that panics in an
+  op also answers 500, on each retry: look for it in the log.
+- An `at` replaced by the core's time (more than a minute ahead) is never
+  earlier than the ops before it in the batch.
+- `op_id`s are kept in `core.db` without a time limit. The file stays when
+  Anki uploads a whole collection over this one: a repeat of an op applied
+  before that still answers `applied`.
 
 Anki sync (`/sync/*`, `/msync/*`) serves the collection of the user in
 `X-Mora-User`. The gateway checks Anki's host key and issues it on

@@ -14,9 +14,11 @@ use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::response::Response;
 use axum::routing::get;
+use axum::routing::post;
 use axum::Router;
 
 use crate::collection;
+use crate::ops;
 use crate::problem;
 use crate::today;
 
@@ -42,6 +44,7 @@ pub fn router(core: CoreState) -> Router {
                 .delete(crate::not_implemented),
         )
         .route("/core/v1/today", get(today::get_today))
+        .route("/core/v1/ops", post(ops::apply_ops))
         .with_state(core)
 }
 
