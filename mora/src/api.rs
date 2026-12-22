@@ -27,6 +27,7 @@ use axum::Router;
 use crate::collection;
 use crate::ops;
 use crate::problem;
+use crate::reads;
 use crate::render;
 use crate::today;
 
@@ -55,6 +56,11 @@ pub fn router(core: CoreState) -> Router {
                 .delete(crate::not_implemented),
         )
         .route("/core/v1/today", get(today::get_today))
+        .route("/core/v1/decks", get(reads::list_decks))
+        .route("/core/v1/notetypes", get(reads::list_notetypes))
+        .route("/core/v1/notes/{note_id}", get(reads::get_note))
+        .route("/core/v1/notes/preview", post(reads::preview_note))
+        .route("/core/v1/notes/duplicates", post(reads::find_duplicates))
         .route("/core/v1/cards/render", post(render::render_cards))
         .route(
             "/core/v1/notetypes/{notetype_id}/css",

@@ -291,12 +291,6 @@ impl Collection {
         let render_key = self.mora_render_key(&card)?;
         let (current, states) = self.mora_card_states_at(card.clone(), now)?;
         let intraday = matches!(card.queue, CardQueue::Learn | CardQueue::PreviewRepeat);
-        let queue = match card.queue {
-            CardQueue::New => "new",
-            CardQueue::Review => "review",
-            _ if card.ctype == CardType::Relearn => "relearning",
-            _ => "learning",
-        };
         // A filtered deck that reschedules keeps the learning steps.
         let current = match current {
             CardState::Filtered(FilteredState::Rescheduling(r)) => {
@@ -315,7 +309,7 @@ impl Collection {
             deck_id: card.deck_id.0,
             home_deck_id: (card.original_deck_id.0 != 0).then_some(card.original_deck_id.0),
             ord: card.template_idx,
-            queue,
+            queue: mora_queue_name(&card),
             due_at: intraday.then(|| mora_time(card.due as i64)),
             remaining_steps,
             card_mtime: card.mtime.0,
@@ -416,6 +410,16 @@ fn mora_deck(deck: &Deck, parent_id: Option<i64>, counts: MoraCounts) -> MoraDec
             "normal"
         },
         counts,
+    }
+}
+
+/// The queue of a card that is neither suspended nor buried.
+pub(super) fn mora_queue_name(card: &Card) -> &'static str {
+    match card.queue {
+        CardQueue::New => "new",
+        CardQueue::Review => "review",
+        _ if card.ctype == CardType::Relearn => "relearning",
+        _ => "learning",
     }
 }
 
