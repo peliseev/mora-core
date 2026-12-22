@@ -25,6 +25,10 @@ use crate::scheduler::states::CardState;
 use crate::scheduler::states::NormalState;
 use crate::scheduler::states::SchedulingStates;
 
+/// Part of every `render_key`: raise it when the core renders the same card
+/// differently, so that clients fetch the renders again.
+const RENDER_VERSION: u32 = 1;
+
 /// The pack without `pack_id` and `generated_at`, which the caller adds.
 #[derive(Serialize)]
 pub struct MoraPack {
@@ -70,7 +74,7 @@ pub struct MoraDeck {
     pub counts: MoraCounts,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub struct MoraCounts {
     pub new: u32,
     pub learning: u32,
@@ -157,17 +161,20 @@ pub struct MoraNamed {
 
 impl Collection {
     /// The day pack. Without `deck_id`, a queue per top-level deck; with it,
-    /// the one queue of that deck (any deck, a subdeck included).
-    pub fn mora_pack(&mut self, deck_id: Option<DeckId>) -> Result<MoraPack> {
+    /// the one queue of that deck (any deck, a subdeck included); None if
+    /// there is no such deck.
+    pub fn mora_pack(&mut self, deck_id: Option<DeckId>) -> Result<Option<MoraPack>> {
+        if let Some(did) = deck_id {
+            if self.storage.get_deck(did)?.is_none() {
+                return Ok(None);
+            }
+        }
         let timing = self.timing_today()?;
         let now = TimestampSecs::now();
         let tree = self.deck_tree(Some(now))?;
-        let decks = self.mora_decks(&tree)?;
+        let decks = self.mora_decks(&tree, deck_id)?;
         let roots: Vec<DeckId> = match deck_id {
-            Some(did) => {
-                self.storage.get_deck(did)?.or_not_found(did)?;
-                vec![did]
-            }
+            Some(did) => vec![did],
             None => tree.children.iter().map(|n| DeckId(n.deck_id)).collect(),
         };
 
@@ -176,6 +183,7 @@ impl Collection {
         let mut cards = vec![];
         let mut seen = HashSet::new();
         let mut note_ids = vec![];
+        let mut seen_notes = HashSet::new();
         for root in roots {
             let entries: Vec<CardId> = self
                 .build_queues(root)?
@@ -187,7 +195,7 @@ impl Collection {
                     continue;
                 }
                 let card = self.storage.get_card(cid)?.or_not_found(cid)?;
-                if !note_ids.contains(&card.note_id) {
+                if seen_notes.insert(card.note_id) {
                     note_ids.push(card.note_id);
                 }
                 cards.push(self.mora_queue_card(card, now, fsrs)?);
@@ -197,9 +205,6 @@ impl Collection {
                 card_ids: entries.into_iter().map(|c| c.0).collect(),
             });
         }
-        // The queues above are not the reviewer's: drop them, as a later
-        // answer through the upstream path would expect its own.
-        self.clear_study_queues();
 
         let notes = note_ids
             .into_iter()
@@ -211,7 +216,7 @@ impl Collection {
         let notetypes = self
             .get_all_notetypes()?
             .iter()
-            .map(|nt| mora_notetype(nt))
+            .map(mora_notetype)
             .collect();
         let presets = self
             .storage
@@ -219,7 +224,7 @@ impl Collection {
             .into_iter()
             .map(|c| mora_preset(c, fsrs))
             .collect();
-        Ok(MoraPack {
+        Ok(Some(MoraPack {
             day: MoraDay {
                 today: timing.days_elapsed,
                 cutoff: mora_time(timing.next_day_at.0),
@@ -230,17 +235,24 @@ impl Collection {
             cards,
             notes,
             notetypes,
-        })
+        }))
     }
 
     /// All decks of the tree as a flat list, parents before children, with
     /// the counts Anki shows in the deck list.
     pub fn mora_deck_list(&mut self) -> Result<Vec<MoraDeck>> {
         let tree = self.deck_tree(Some(TimestampSecs::now()))?;
-        self.mora_decks(&tree)
+        self.mora_decks(&tree, None)
     }
 
-    fn mora_decks(&mut self, tree: &DeckTreeNode) -> Result<Vec<MoraDeck>> {
+    /// The tree leaves out an empty Default deck. It is listed anyway when
+    /// something refers to it: cards out in a filtered deck, whose home it
+    /// is, or the request itself.
+    fn mora_decks(
+        &mut self,
+        tree: &DeckTreeNode,
+        requested: Option<DeckId>,
+    ) -> Result<Vec<MoraDeck>> {
         let by_id: HashMap<DeckId, Deck> = self
             .storage
             .get_all_decks()?
@@ -249,7 +261,24 @@ impl Collection {
             .collect();
         let mut out = vec![];
         flatten_tree(tree, None, &by_id, &mut out);
+        let default = DeckId(1);
+        if !out.iter().any(|d| d.id == default.0)
+            && (requested == Some(default) || self.mora_is_home_deck(default)?)
+        {
+            if let Some(deck) = by_id.get(&default) {
+                out.push(mora_deck(deck, None, MoraCounts::default()));
+            }
+        }
         Ok(out)
+    }
+
+    /// Whether a filtered deck holds cards of this deck.
+    fn mora_is_home_deck(&self, did: DeckId) -> Result<bool> {
+        Ok(self
+            .storage
+            .db
+            .prepare_cached("select 1 from cards where odid = ? limit 1")?
+            .exists([did])?)
     }
 
     fn mora_queue_card(
@@ -292,8 +321,11 @@ impl Collection {
         })
     }
 
-    /// Changes with anything a render of the card depends on: the card, its
-    /// note, note type and decks (`{{Deck}}`).
+    /// Changes with anything a render of the card depends on, and only with
+    /// that: the note's text and tags, the note type, the template, the home
+    /// deck's name (`{{Deck}}`) and the flag (`{{CardFlag}}`). Not the mtime
+    /// of the card or deck: every answer in the deck moves them, and the
+    /// whole queue would be rendered again.
     pub fn mora_render_key(&mut self, card: &Card) -> Result<String> {
         let note = self
             .storage
@@ -302,17 +334,20 @@ impl Collection {
         let nt = self
             .get_notetype(note.notetype_id)?
             .or_not_found(note.notetype_id)?;
-        let mut parts = vec![card.mtime.0, note.mtime.0];
-        parts.push(nt.mtime_secs.0);
-        for did in [card.deck_id, card.original_deck_id] {
-            if did.0 != 0 {
-                if let Some(deck) = self.get_deck(did)? {
-                    parts.push(deck.mtime_secs.0);
-                }
-            }
-        }
-        let raw: Vec<String> = parts.iter().map(i64::to_string).collect();
-        Ok(mora_key("r", raw.join(":").as_bytes()))
+        let deck = self
+            .get_deck(card.original_deck_id.or(card.deck_id))?
+            .map(|d| d.human_name());
+        let content = (
+            RENDER_VERSION,
+            card.id.0,
+            card.template_idx,
+            card.flags,
+            (nt.id.0, nt.mtime_secs.0),
+            deck,
+            note.fields(),
+            &note.tags,
+        );
+        Ok(mora_key("r", &serde_json::to_vec(&content)?))
     }
 
     pub fn mora_note(&mut self, note: &Note) -> Result<MoraNote> {
@@ -343,20 +378,29 @@ fn flatten_tree(
 ) {
     for child in &node.children {
         if let Some(deck) = by_id.get(&DeckId(child.deck_id)) {
-            out.push(MoraDeck {
-                id: child.deck_id,
-                name: deck.human_name(),
-                parent_id: parent,
-                preset_id: deck.config_id().map(|c| c.0),
-                kind: if child.filtered { "filtered" } else { "normal" },
-                counts: MoraCounts {
-                    new: child.new_count,
-                    learning: child.learn_count,
-                    review: child.review_count,
-                },
-            });
+            let counts = MoraCounts {
+                new: child.new_count,
+                learning: child.learn_count,
+                review: child.review_count,
+            };
+            out.push(mora_deck(deck, parent, counts));
         }
         flatten_tree(child, Some(child.deck_id), by_id, out);
+    }
+}
+
+fn mora_deck(deck: &Deck, parent_id: Option<i64>, counts: MoraCounts) -> MoraDeck {
+    MoraDeck {
+        id: deck.id.0,
+        name: deck.human_name(),
+        parent_id,
+        preset_id: deck.config_id().map(|c| c.0),
+        kind: if deck.is_filtered() {
+            "filtered"
+        } else {
+            "normal"
+        },
+        counts,
     }
 }
 
@@ -421,4 +465,121 @@ pub fn mora_notetype(nt: &Arc<Notetype>) -> MoraNotetype {
 /// Changes with the note type's CSS.
 pub fn mora_css_key(nt: &Notetype) -> String {
     mora_key("c", nt.config.css.as_bytes())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::decks::FilteredSearchTerm;
+    use crate::scheduler::answering::MoraAnswer;
+    use crate::scheduler::answering::Rating;
+
+    fn add(col: &mut Collection, deck: &str, front: &str) -> CardId {
+        let did = col.get_or_create_normal_deck(deck).unwrap().id;
+        let nt = col.get_notetype_by_name("Basic").unwrap().unwrap();
+        let mut note = nt.new_note();
+        note.set_field(0, front).unwrap();
+        col.add_note(&mut note, did).unwrap();
+        col.storage.card_ids_of_notes(&[note.id]).unwrap()[0]
+    }
+
+    fn pack(col: &mut Collection) -> MoraPack {
+        col.mora_pack(None).unwrap().unwrap()
+    }
+
+    fn render_key(col: &mut Collection, cid: CardId) -> String {
+        let card = col.storage.get_card(cid).unwrap().unwrap();
+        col.mora_render_key(&card).unwrap()
+    }
+
+    #[test]
+    fn render_key_follows_content_not_scheduling() {
+        let mut col = Collection::new();
+        let one = add(&mut col, "Serbian::Verbs", "one");
+        let two = add(&mut col, "Serbian::Verbs", "two");
+        let before = [render_key(&mut col, one), render_key(&mut col, two)];
+        assert_ne!(before[0], before[1]);
+        col.mora_answer_card_at(&MoraAnswer {
+            card_id: one,
+            rating: Rating::Good,
+            answered_at: TimestampMillis::now(),
+            milliseconds_taken: 1000,
+        })
+        .unwrap();
+        assert_eq!(
+            [render_key(&mut col, one), render_key(&mut col, two)],
+            before
+        );
+
+        let mut last = before[1].clone();
+        let mut changed = |col: &mut Collection, what: &str| {
+            let key = render_key(col, two);
+            assert_ne!(key, last, "{what}");
+            last = key;
+        };
+        col.set_card_flag(&[two], 1).unwrap();
+        changed(&mut col, "flag");
+        // Within the same second: mtime alone would not show it.
+        let nid = col.storage.get_card(two).unwrap().unwrap().note_id;
+        let mut note = col.storage.get_note(nid).unwrap().unwrap();
+        note.set_field(1, "back").unwrap();
+        col.update_note(&mut note).unwrap();
+        changed(&mut col, "field");
+        let parent = col.get_deck_id("Serbian").unwrap().unwrap();
+        col.rename_deck(parent, "Srpski").unwrap();
+        changed(&mut col, "deck name");
+    }
+
+    #[test]
+    fn default_deck_is_listed_while_a_filtered_deck_has_its_cards() {
+        let mut col = Collection::new();
+        add(&mut col, "Serbian", "other");
+        let has_default = |p: &MoraPack| p.decks.iter().any(|d| d.id == 1);
+        assert!(!has_default(&pack(&mut col)), "empty: hidden, as in Anki");
+        let asked = col.mora_pack(Some(DeckId(1))).unwrap().unwrap();
+        assert!(has_default(&asked));
+        assert_eq!(asked.queues.len(), 1);
+
+        let cid = add(&mut col, "Default", "mine");
+        let mut deck = col.get_or_create_filtered_deck(DeckId(0)).unwrap();
+        deck.human_name = "Cram".into();
+        deck.config.search_terms = vec![FilteredSearchTerm {
+            search: "deck:Default".into(),
+            limit: 10,
+            order: 0,
+        }];
+        let cram = col.add_or_update_filtered_deck(deck).unwrap().output;
+        let p = pack(&mut col);
+        let card = p.cards.iter().find(|c| c.card_id == cid.0).unwrap();
+        assert_eq!(card.deck_id, cram.0);
+        assert_eq!(card.home_deck_id, Some(1));
+        assert!(has_default(&p));
+        assert_eq!(
+            p.decks.iter().find(|d| d.id == cram.0).unwrap().kind,
+            "filtered"
+        );
+    }
+
+    #[test]
+    fn fsrs_state_and_params_are_in_the_pack() {
+        let mut col = Collection::new();
+        let cid = add(&mut col, "Serbian", "one");
+        col.set_config_bool(BoolKey::Fsrs, true, false).unwrap();
+        col.mora_answer_card_at(&MoraAnswer {
+            card_id: cid,
+            rating: Rating::Again,
+            answered_at: TimestampMillis::now(),
+            milliseconds_taken: 1000,
+        })
+        .unwrap();
+        let p = pack(&mut col);
+        assert!(p.presets[0].fsrs.is_some());
+        assert!(p.cards[0].memory.as_ref().unwrap().stability > 0.0);
+    }
+
+    #[test]
+    fn unknown_deck_is_none() {
+        let mut col = Collection::new();
+        assert!(col.mora_pack(Some(DeckId(42))).unwrap().is_none());
+    }
 }

@@ -148,6 +148,15 @@ impl SimpleServer {
         F: FnOnce(&mut Collection) -> crate::error::Result<T>,
     {
         let mut state = self.state.lock().unwrap();
+        if let (Some(users_dir), MoraOpen::Existing) = (&self.mora_users, open) {
+            // No folder and no slot for a user who has nothing yet.
+            if is_uuid(hkey)
+                && !state.users.contains_key(hkey)
+                && !users_dir.join(hkey).join("collection.anki2").exists()
+            {
+                return Some(Err(MoraColError::NoCollection));
+            }
+        }
         let user = match &self.mora_users {
             Some(users_dir) => match user_by_uuid(&mut state, users_dir, hkey) {
                 Ok(user) => user,
@@ -175,7 +184,11 @@ impl SimpleServer {
             return Some(Err(MoraColError::Open(format!("{e:?}"))));
         }
         let op = op.take().unwrap();
-        Some(op(user.col.as_mut().unwrap()).map_err(MoraColError::Op))
+        let col = user.col.as_mut().unwrap();
+        // Anki sync writes the config (localOffset, the rollover hour) past
+        // this cache, and the collection stays open between requests.
+        col.state.scheduler_info = None;
+        Some(op(col).map_err(MoraColError::Op))
     }
 
     /// The folder of a user of a server from mora_new(): their collection
@@ -512,6 +525,31 @@ mod test {
         assert_eq!(found.len(), 1);
     }
 
+    // The day boundary comes from the config, which a sync writes past the
+    // cached timing of the open server collection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn day_boundary_follows_a_synced_config() {
+        let ctx = Ctx::new().await;
+        ctx.uploaded(1).await;
+        let mut col = ctx.client_col();
+        let mut cutoffs = vec![];
+        for rollover in [9, 11] {
+            // Anki sees a change by a later mtime, in milliseconds.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            col.transact_no_undo(|col| col.set_v2_rollover(rollover))
+                .unwrap();
+            let out = NormalSyncer::new(&mut col, ctx.client.clone())
+                .sync()
+                .await
+                .unwrap();
+            assert!(matches!(out.required, SyncActionRequired::NoChanges));
+            let timing = ctx.server_col(|col| col.timing_today()).await;
+            cutoffs.push(timing.next_day_at.0);
+        }
+        let moved = (cutoffs[1] - cutoffs[0]).rem_euclid(86_400);
+        assert_eq!(moved, 2 * 3600);
+    }
+
     // Experiment: an operation that meets a sync session waits for its end
     // and does not abort it.
     #[tokio::test(flavor = "multi_thread")]
@@ -840,12 +878,7 @@ mod test {
         };
         let res = run(MoraOpen::Existing, 100).await.unwrap();
         assert!(matches!(res, Err(MoraColError::NoCollection)));
-        assert!(!server_dir
-            .path()
-            .join("users")
-            .join(ALICE)
-            .join("collection.anki2")
-            .exists());
+        assert!(!server_dir.path().join("users").join(ALICE).exists());
         assert!(run(MoraOpen::Create, 100).await.unwrap().is_ok());
         let res = run(MoraOpen::Create, 100).await.unwrap();
         assert!(matches!(res, Err(MoraColError::Exists)));

@@ -11,6 +11,7 @@ use anki::mora::pack::MoraPack;
 use anki::prelude::DeckId;
 use anki::prelude::TimestampMillis;
 use anki::sync::http_server::mora::MoraOpen;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::Query;
 use axum::extract::State;
 use axum::http::header;
@@ -33,8 +34,9 @@ struct Pack {
 pub async fn get_today(
     State(core): State<CoreState>,
     caller: Caller,
-    Query(query): Query<HashMap<String, String>>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> Result<Response, Response> {
+    let Query(query) = query.map_err(|e| problem::invalid_request(&e.body_text()))?;
     let deck_id = match query.get("deck_id") {
         None => None,
         Some(v) => Some(
@@ -49,7 +51,8 @@ pub async fn get_today(
         .with_col(&caller, MoraOpen::Existing, move |col| {
             col.mora_pack(deck_id)
         })
-        .await?;
+        .await?
+        .ok_or_else(|| problem::not_found("No such deck."))?;
     let body = serde_json::to_vec(&pack).map_err(|e| problem::internal(&e.to_string()))?;
     let pack = Pack {
         // The same content gives the same id: the gateway's ETag.

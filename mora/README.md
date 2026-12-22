@@ -38,7 +38,9 @@ Modified for Mora, starting 2026-12-20:
   operation on a user's collection next to Anki sync. The operation waits
   for an active sync session to end instead of aborting it, and gives up
   after a timeout. A blocking variant for the API checks whether the
-  collection file exists: a read never creates an empty collection.
+  collection file exists: a read never creates an empty collection. The
+  day boundary is computed anew for each operation, as a sync may have
+  changed the config it comes from.
 - Same files: a server whose users are named by the `X-Mora-User` header
   instead of `SYNC_USER*` accounts. The host key of a request is not
   checked (the gateway did that), `hostKey` login is refused, a user's
@@ -90,13 +92,20 @@ conventions (errors, ids, time, the op log) are in its description. Built:
 - An operation that meets an Anki sync session waits for it up to 10 s,
   then 503 `collection_busy` with `Retry-After`.
 - `X-Mora-Utc-Offset` (minutes east of UTC) is stored as the collection's
-  `localOffset` before the operation; the day boundary follows it.
+  `localOffset` before the operation; the day boundary follows it. Only
+  routes whose contract has the header store it.
+- `decks` leaves out an empty Default deck, as Anki does, unless cards of
+  it are in a filtered deck or `deck_id` asks for it.
 - Each request is logged with its time and the gateway's `X-Request-Id`.
 
 Differences from the contract, until the missing piece exists:
 
 - Templates `intro-ru` and `intro-en` give an empty collection, like
   `empty`: the intro deck is not made yet.
+- `render_key` is a hash of what the render shows (note text and tags, note
+  type, home deck name, flag), not of the `mtime` of card and deck: an
+  answer moves those for the whole deck, and every card would be rendered
+  again.
 
 Anki sync (`/sync/*`, `/msync/*`) serves the collection of the user in
 `X-Mora-User`. The gateway checks Anki's host key and issues it on

@@ -4,7 +4,6 @@
 //! Errors as `application/problem+json` (RFC 9457) with the machine `code`
 //! of `api/README.md`.
 
-use anki::error::AnkiError;
 use anki::sync::http_server::mora::MoraColError;
 use axum::http::header;
 use axum::http::StatusCode;
@@ -83,19 +82,8 @@ pub fn from_col_error(err: MoraColError) -> Response {
             "The collection exists.",
         ),
         MoraColError::Open(e) => internal(&format!("open collection: {e}")),
-        MoraColError::Op(e) => from_anki_error(e),
-    }
-}
-
-pub fn from_anki_error(err: AnkiError) -> Response {
-    match err {
-        AnkiError::NotFound { .. } => not_found(&err.to_string()),
-        AnkiError::InvalidInput { .. } => problem_with(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "validation_failed",
-            "Invalid data.",
-            Some(&err.to_string()),
-        ),
-        other => internal(&format!("{other:?}")),
+        // Operations report what the request named and is missing
+        // themselves; an error here is ours or a damaged collection.
+        MoraColError::Op(e) => internal(&format!("{e:?}")),
     }
 }

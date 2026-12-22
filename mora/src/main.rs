@@ -11,6 +11,9 @@
 //! routes are the stock Anki server with its own accounts instead, and
 //! `/core/v1` is off.
 
+// A handler's error is the HTTP response itself.
+#![allow(clippy::result_large_err)]
+
 mod api;
 mod collection;
 mod problem;

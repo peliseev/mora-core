@@ -43,6 +43,7 @@ pub async fn create_collection(
             &format!("unknown template, one of: {}", TEMPLATES.join(", ")),
         ));
     }
+    let caller = caller.ignore_offset();
     let info = core
         .with_col(&caller, MoraOpen::Create, |col| col.mora_collection_info())
         .await?;
@@ -54,6 +55,7 @@ pub async fn get_collection(
     State(core): State<CoreState>,
     caller: Caller,
 ) -> Result<Response, Response> {
+    let caller = caller.ignore_offset();
     let info = core
         .with_col(&caller, MoraOpen::Existing, |col| {
             col.mora_collection_info()

@@ -126,7 +126,9 @@ async fn collection_is_created_once() {
     assert_eq!((s, body["code"].as_str()), (404, Some("not_found")));
     let (s, _) = ctx.get("/core/v1/today").await;
     assert_eq!(s, 404, "no collection appears on a read");
-    assert!(!ctx.user_dir().join("collection.anki2").exists());
+    assert!(!ctx.user_dir().exists(), "nor the user's folder");
+    let (s, body) = send(ctx.request(reqwest::Method::DELETE, "/core/v1/collection")).await;
+    assert_eq!((s, body["code"].as_str()), (503, Some("unavailable")));
 
     let (s, body) = ctx
         .post(
@@ -209,7 +211,9 @@ async fn today_has_a_queue_per_top_deck() {
     assert_eq!(card(new_a)["queue"], "new");
     assert_eq!(card(new_a)["intervals_secs"]["again"], 60);
     assert_eq!(card(new_a)["intervals_secs"]["good"], 600);
-    assert_eq!(card(new_a)["intervals_secs"]["easy"], 4 * 86_400);
+    // 4 days with Anki's fuzz, which depends on the card id.
+    let easy = card(new_a)["intervals_secs"]["easy"].as_i64().unwrap();
+    assert!((3 * 86_400..=5 * 86_400).contains(&easy), "{easy}");
     assert!(card(new_a)["memory"].is_null());
     assert!(card(new_a).get("due_at").is_none());
     assert_eq!(card(learning)["queue"], "learning");
@@ -315,4 +319,16 @@ fn busy_is_503_with_retry_after() {
     let resp = crate::problem::from_col_error(anki::sync::http_server::mora::MoraColError::Busy);
     assert_eq!(resp.status().as_u16(), 503);
     assert_eq!(resp.headers()["retry-after"], "5");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn damaged_collection_is_500() {
+    let ctx = Ctx::new().await;
+    {
+        let mut col = ctx.col();
+        add_basic(&mut col, "Serbian", "dobar dan", "good day");
+        col.storage.db().execute_batch("delete from notes").unwrap();
+    }
+    let (s, body) = ctx.get("/core/v1/today").await;
+    assert_eq!((s, body["code"].as_str()), (500, Some("internal")));
 }

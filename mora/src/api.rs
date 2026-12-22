@@ -37,7 +37,9 @@ pub fn router(core: CoreState) -> Router {
     Router::new()
         .route(
             "/core/v1/collection",
-            get(collection::get_collection).post(collection::create_collection),
+            get(collection::get_collection)
+                .post(collection::create_collection)
+                .delete(crate::not_implemented),
         )
         .route("/core/v1/today", get(today::get_today))
         .with_state(core)
@@ -48,6 +50,17 @@ pub fn router(core: CoreState) -> Router {
 pub struct Caller {
     pub user: String,
     pub utc_offset: Option<i32>,
+}
+
+impl Caller {
+    /// For a route whose contract has no `X-Mora-Utc-Offset`: storing the
+    /// offset changes the collection's config, which Anki syncs whole.
+    pub fn ignore_offset(self) -> Caller {
+        Caller {
+            utc_offset: None,
+            ..self
+        }
+    }
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Caller {
