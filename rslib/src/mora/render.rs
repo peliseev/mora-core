@@ -349,13 +349,13 @@ mod test {
         }
         let did = col.get_or_create_normal_deck("Serbian").unwrap().id;
         col.add_note(&mut note, did).unwrap();
-        let cids = col.search_cards(note.id, SortMode::NoOrder).unwrap();
-        let mut out = col
-            .mora_render_cards(&[cids[0], CardId(42)], strip)
-            .unwrap();
+        // Cloze cards are made in no fixed order.
+        let card = col.storage.get_card_by_ordinal(note.id, 0);
+        let cid = card.unwrap().unwrap().id;
+        let mut out = col.mora_render_cards(&[cid, CardId(42)], strip).unwrap();
         assert_eq!(out.missing, [42]);
         let render = out.renders.remove(0);
-        assert_eq!(render.card_id, Some(cids[0].0));
+        assert_eq!(render.card_id, Some(cid.0));
         assert!(render.render_key.as_ref().unwrap().starts_with("r_"));
         render
     }
