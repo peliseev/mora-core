@@ -38,9 +38,19 @@ impl Collection {
         at: TimestampSecs,
     ) -> Result<SchedulingStates> {
         let card = self.storage.get_card(cid)?.or_not_found(cid)?;
+        Ok(self.mora_card_states_at(card, at)?.1)
+    }
+
+    /// The card's current state and its button states at `at`, as in
+    /// mora_scheduling_states_at().
+    pub(crate) fn mora_card_states_at(
+        &mut self,
+        card: Card,
+        at: TimestampSecs,
+    ) -> Result<(CardState, SchedulingStates)> {
         let updater = self.card_state_updater_at(card, Some(at))?;
         let current = updater.current_card_state();
-        Ok(current.next_states(&updater.state_context(None)))
+        Ok((current, current.next_states(&updater.state_context(None))))
     }
 
     /// Answer a card as of `answer.answered_at`: the next state is computed

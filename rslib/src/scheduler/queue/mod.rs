@@ -152,7 +152,8 @@ fn new_scheduling_context(col: &mut Collection, card: &Card) -> Result<Schedulin
 impl CardQueues {
     /// An iterator over the card queues, in the order the cards will
     /// be presented.
-    fn iter(&self) -> impl Iterator<Item = QueueEntry> + '_ {
+    /// Mora: pub(crate) for the day pack (rslib/src/mora/pack.rs).
+    pub(crate) fn iter(&self) -> impl Iterator<Item = QueueEntry> + '_ {
         self.intraday_now_iter()
             .map(Into::into)
             .chain(self.main.iter().map(Into::into))
