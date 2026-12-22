@@ -15,6 +15,7 @@ use super::pack::mora_queue_name;
 use super::pack::MoraNote;
 use super::pack::MoraNotetype;
 use super::render::MoraRender;
+use super::render::RenderBudget;
 use crate::card::CardQueue;
 use crate::notes::field_checksum;
 use crate::notetype::CardGenContext;
@@ -67,6 +68,9 @@ impl Collection {
         let Some(note) = self.storage.get_note(nid)? else {
             return Ok(None);
         };
+        // Cards buried yesterday are not buried any more.
+        let timing = self.timing_today()?;
+        self.unbury_if_day_rolled_over(timing)?;
         let mut cards = self.storage.all_cards_of_note(nid)?;
         cards.sort_by_key(|c| c.template_idx);
         let cards = cards
@@ -129,21 +133,28 @@ impl Collection {
         ) {
             return Ok(Ok(vec![]));
         }
+        // The rest of what adding does to a note before its cards are made.
+        note.tags = self.canonify_tags_without_registering(note.tags, Usn(0))?;
+        let normalize = self.get_config_bool(BoolKey::NormalizeNoteText);
+        note.prepare_for_update(&nt, normalize)?;
         let ctx = CardGenContext::new(nt.as_ref(), None, Usn(0));
         let mut cards = ctx.new_cards_required(&note, &[], true);
         cards.sort_by_key(|c| c.ord);
-        cards
-            .into_iter()
-            .map(|c| {
-                let card = Card {
-                    template_idx: c.ord as u16,
-                    deck_id: c.did.unwrap_or(draft.deck_id),
-                    ..Default::default()
-                };
-                self.mora_render(&note, &card, &nt, false)
-            })
-            .collect::<Result<_>>()
-            .map(Ok)
+        let mut renders = vec![];
+        let mut budget = RenderBudget::default();
+        for c in cards {
+            let card = Card {
+                template_idx: c.ord as u16,
+                deck_id: self.deck_for_adding(Some(draft.deck_id), c.did)?.0,
+                ..Default::default()
+            };
+            let render = self.mora_render(&note, &card, &nt, false)?;
+            if !budget.add(&render) {
+                return wrong("/fields", "the cards of the note are over 32 MB together");
+            }
+            renders.push(render);
+        }
+        Ok(Ok(renders))
     }
 
     /// Notes of the type whose first field is the same by Anki's rule: the
@@ -157,7 +168,9 @@ impl Collection {
         let Some(nt) = self.get_notetype(ntid)? else {
             return Ok(vec![]);
         };
-        let Some(text) = nt.fields.first().and_then(|f| fields.get(&f.name)) else {
+        // Field names as note.add reads them: in any case, the last one wins.
+        let first_field = |(name, _): &(&String, &String)| nt.get_field_ord(name) == Some(0);
+        let Some((_, text)) = fields.iter().rfind(first_field) else {
             return Ok(vec![]);
         };
         let text = if self.get_config_bool(BoolKey::NormalizeNoteText) {
@@ -187,6 +200,7 @@ mod test {
     use anki_proto::scheduler::bury_or_suspend_cards_request::Mode;
 
     use super::*;
+    use crate::decks::NativeDeckName;
 
     fn fields(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -257,6 +271,68 @@ mod test {
     }
 
     #[test]
+    fn preview_refuses_a_filtered_deck() {
+        let mut col = Collection::new();
+        let mut d = draft(&mut col, "Basic", &[("Front", "a")]);
+        let mut cram = Deck::new_filtered();
+        cram.name = NativeDeckName::from_human_name("Cram");
+        col.add_deck(&mut cram).unwrap();
+        d.deck_id = cram.id;
+        let err = col.mora_note_preview(&d).unwrap().unwrap_err();
+        assert_eq!(err.pointer, "/deck_id");
+    }
+
+    /// The preview is what the render of the added note is.
+    #[test]
+    fn preview_matches_the_note_when_added() {
+        let mut col = Collection::new();
+        let reversed = "Basic (and reversed card)";
+        let mut nt = (*col.get_notetype_by_name(reversed).unwrap().unwrap()).clone();
+        nt.templates[0].config.q_format = "{{Front}} {{Deck}} {{Tags}}".into();
+        nt.templates[1].config.q_format = "{{Back}}{{#Tags}}{{Deck}}{{/Tags}}".into();
+        // The template's deck is gone: the note's deck is used.
+        nt.templates[0].config.target_deck_id = 42;
+        col.update_notetype(&mut nt, false).unwrap();
+        let pairs: [&[(&str, &str)]; 3] = [
+            &[("front", "a"), ("Back", "b")],
+            // A control character is not text.
+            &[("Front", "a"), ("Back", "\u{b}")],
+            // Decomposed: an "i" and its accent.
+            &[("Front", "i\u{301}<img src=\"i\u{301}.png\">")],
+        ];
+        for (i, pairs) in pairs.into_iter().enumerate() {
+            for tags in [vec![], vec![" "], vec!["b a", "a", "B"]] {
+                let mut d = draft(&mut col, reversed, pairs);
+                d.tags = tags.iter().map(|t| t.to_string()).collect();
+                let preview = col.mora_note_preview(&d).unwrap().unwrap();
+
+                let mut note = nt.new_note();
+                for (name, value) in &d.fields {
+                    note.set_field(nt.get_field_ord(name).unwrap(), value.as_str())
+                        .unwrap();
+                }
+                note.tags = d.tags.clone();
+                col.add_note(&mut note, d.deck_id).unwrap();
+                let mut cards = col.storage.all_cards_of_note(note.id).unwrap();
+                cards.sort_by_key(|c| c.template_idx);
+                let cids: Vec<_> = cards.iter().map(|c| c.id).collect();
+                let added = col.mora_render_cards(&cids, false).unwrap().unwrap();
+                let show = |r: &MoraRender| {
+                    (
+                        r.ord,
+                        r.question_html.clone(),
+                        r.answer_html.clone(),
+                        r.media.clone(),
+                    )
+                };
+                let preview: Vec<_> = preview.iter().map(show).collect();
+                let added: Vec<_> = added.renders.iter().map(show).collect();
+                assert_eq!(preview, added, "draft {i}, tags {tags:?}");
+            }
+        }
+    }
+
+    #[test]
     fn note_detail_shows_every_card() {
         let mut col = Collection::new();
         let nt = col
@@ -272,6 +348,8 @@ mod test {
             .unwrap();
         col.bury_or_suspend_cards(&[cards[1].id], Mode::BuryUser)
             .unwrap();
+        let today = col.timing_today().unwrap().days_elapsed;
+        col.set_last_unburied_day(today).unwrap();
         let detail = col.mora_note_detail(note.id).unwrap().unwrap();
         let queues: Vec<_> = detail.cards.iter().map(|c| (c.ord, c.queue)).collect();
         assert_eq!(queues, [(0, "suspended"), (1, "buried")]);
@@ -279,6 +357,10 @@ mod test {
         assert_eq!(json["note_id"], note.id.0);
         assert_eq!(json["fields"]["Front"], "a");
         assert!(col.mora_note_detail(NoteId(42)).unwrap().is_none());
+        // The next day.
+        col.set_last_unburied_day(today + 100).unwrap();
+        let detail = col.mora_note_detail(note.id).unwrap().unwrap();
+        assert_eq!(detail.cards[1].queue, "new");
     }
 
     #[test]
@@ -300,6 +382,8 @@ mod test {
         assert_eq!(find("x"), [0i64; 0], "the image counts");
         assert_eq!(find("x <img src=\"a.png\">"), [nids[3]]);
         assert_eq!(find("<br>"), [0i64; 0]);
+        let lower = fields(&[("front", "kafa")]);
+        assert_eq!(col.mora_duplicates(nt.id, &lower).unwrap(), [nids[2]]);
         let other = fields(&[("Front", "caj")]);
         assert!(col
             .mora_duplicates(NotetypeId(42), &other)

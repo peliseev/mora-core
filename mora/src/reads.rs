@@ -78,6 +78,8 @@ pub async fn preview_note(
     Body(body): Body,
 ) -> Result<Response, Response> {
     let draft: NoteDraft = parse_json(&body)?;
+    check_id("notetype_id", draft.notetype_id)?;
+    check_id("deck_id", draft.deck_id)?;
     let draft = MoraNoteDraft {
         notetype_id: NotetypeId(draft.notetype_id),
         deck_id: DeckId(draft.deck_id),
@@ -105,10 +107,20 @@ pub async fn find_duplicates(
     Body(body): Body,
 ) -> Result<Response, Response> {
     let req: FindDuplicates = parse_json(&body)?;
+    check_id("notetype_id", req.notetype_id)?;
     let note_ids = core
         .with_col(&caller.ignore_offset(), MoraOpen::Existing, move |col| {
             col.mora_duplicates(NotetypeId(req.notetype_id), &req.fields)
         })
         .await?;
     Ok(Json(json!({ "note_ids": note_ids })).into_response())
+}
+
+fn check_id(name: &str, id: i64) -> Result<(), Response> {
+    if id < 1 {
+        return Err(problem::invalid_request(&format!(
+            "/{name}: an id is a positive integer"
+        )));
+    }
+    Ok(())
 }

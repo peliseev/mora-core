@@ -156,7 +156,9 @@ Op log details beyond the contract:
   before that still answers `applied`.
 
 A preview has no renders when `note.add` would refuse the text, and is 422
-when it would refuse the note type, deck or a field name.
+when it would refuse the note type, deck or a field name, or when the
+cards are over 32 MB of HTML together. Duplicates of an unknown note type or
+without its first field are an empty list.
 
 Render details beyond the contract:
 
