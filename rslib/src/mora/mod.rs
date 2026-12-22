@@ -7,6 +7,7 @@
 //! (`mora/api/core-api.yaml`). Code lives here when it needs parts of rslib
 //! that are not public; the types serialize to the JSON of the contract.
 
+pub mod notes;
 pub mod ops;
 pub mod pack;
 pub mod render;

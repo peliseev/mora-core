@@ -25,8 +25,9 @@ Modified for Mora, starting 2026-12-20:
   collection API (`/core/v1`) over a user's server collection: the day pack
   (a queue per top-level deck, built as Anki builds it when the deck is
   opened, with button intervals and FSRS state), the device's UTC offset
-  as the collection's `localOffset`, and card renders (`render.rs`) with
-  sound and the type-in answer taken out of the HTML.
+  as the collection's `localOffset`, card renders (`render.rs`) with sound and
+  the type-in answer taken out of the HTML, and notes for the editor
+  (`notes.rs`).
 - `rslib/src/scheduler/queue/mod.rs`: the queue iterator is visible inside
   rslib, for the day pack.
 - `rslib/src/mora/ops.rs` (new): the op log, the single write path of the
@@ -104,6 +105,8 @@ conventions (errors, ids, time, the op log) are in its description. Built:
 | `POST`, `GET /core/v1/collection` | Create from a template, info |
 | `GET /core/v1/today` | Day pack, `?deck_id=` for one exact queue |
 | `POST /core/v1/cards/render` | HTML of up to 200 cards |
+| `GET /core/v1/decks`, `GET /core/v1/notetypes`, `GET /core/v1/notes/{id}` | Decks with counts, note types, a note with its cards |
+| `POST /core/v1/notes/preview`, `POST /core/v1/notes/duplicates` | For the note editor |
 | `GET /core/v1/notetypes/{id}/css`, `GET /core/v1/media/{name}` | What a render refers to, with `ETag` |
 | `POST /core/v1/ops` | Op log: a result per op |
 
@@ -151,6 +154,11 @@ Op log details beyond the contract:
 - `op_id`s are kept in `core.db` without a time limit. The file stays when
   Anki uploads a whole collection over this one: a repeat of an op applied
   before that still answers `applied`.
+
+A preview has no renders when `note.add` would refuse the text, and is 422
+when it would refuse the note type, deck or a field name, or when the
+cards are over 32 MB of HTML together. Duplicates of an unknown note type or
+without its first field are an empty list.
 
 Render details beyond the contract:
 

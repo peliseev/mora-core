@@ -15,9 +15,12 @@
 #![allow(clippy::result_large_err)]
 
 mod api;
+#[cfg(test)]
+mod bench;
 mod collection;
 mod ops;
 mod problem;
+mod reads;
 mod render;
 #[cfg(test)]
 mod tests;

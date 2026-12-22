@@ -343,7 +343,7 @@ impl Collection {
 
     /// If deck ID or overriding deck id both don't exist or point to filtered
     /// decks, fall back on default.
-    fn deck_for_adding(
+    pub(crate) fn deck_for_adding(
         &mut self,
         did: Option<DeckId>,
         did_override: Option<DeckId>,

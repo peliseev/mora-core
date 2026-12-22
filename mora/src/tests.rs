@@ -28,6 +28,7 @@ pub const USER: &str = "0193e600-0000-7000-8000-000000000001";
 pub struct Ctx {
     pub data: TempDir,
     pub base: String,
+    pub server: Arc<SimpleServer>,
     client: reqwest::Client,
 }
 
@@ -40,7 +41,7 @@ impl Ctx {
         });
         let app: Router = crate::app(
             Arc::new(SECRET.into()),
-            Some(SimpleServer::mora_user_router(server)),
+            Some(SimpleServer::mora_user_router(server.clone())),
             Some(core),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -54,6 +55,7 @@ impl Ctx {
         });
         Ctx {
             data,
+            server,
             base: format!("http://{addr}"),
             client: reqwest::Client::new(),
         }
@@ -515,4 +517,71 @@ async fn a_body_over_the_limit_is_413() {
         .post("/core/v1/ops", serde_json::json!({"ops": [big]}))
         .await;
     assert_eq!((s, body["code"].as_str()), (413, Some("too_large")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decks_notetypes_and_notes_are_read() {
+    let ctx = Ctx::new().await;
+    for path in ["/core/v1/decks", "/core/v1/notetypes", "/core/v1/notes/42"] {
+        assert_eq!(ctx.get(path).await.0, 404, "{path}: no collection");
+    }
+    let (nid, basic, did) = {
+        let mut col = ctx.col();
+        let cid = add_basic(&mut col, "Serbian::Verbs", "biti", "to be");
+        let nid = col.storage.get_card(cid).unwrap().unwrap().note_id();
+        let basic = col.get_notetype_by_name("Basic").unwrap().unwrap().id;
+        (
+            nid.0,
+            basic.0,
+            col.get_deck_id("Serbian").unwrap().unwrap().0,
+        )
+    };
+    let (s, body) = ctx.get("/core/v1/decks").await;
+    assert_eq!(s, 200);
+    let names: Vec<_> = body["decks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Serbian", "Serbian::Verbs"]);
+    assert_eq!(body["decks"][1]["parent_id"], did);
+    assert_eq!(body["decks"][0]["counts"]["new"], 1);
+
+    let (s, body) = ctx.get("/core/v1/notetypes").await;
+    assert_eq!(s, 200);
+    let types = body["notetypes"].as_array().unwrap();
+    assert!(types
+        .iter()
+        .any(|t| t["name"] == "Cloze" && t["kind"] == "cloze"));
+
+    let (s, note) = ctx.get(&format!("/core/v1/notes/{nid}")).await;
+    assert_eq!(s, 200);
+    assert_eq!(note["fields"]["Back"], "to be");
+    assert_eq!(note["cards"][0]["queue"], "new");
+    assert_eq!(ctx.get("/core/v1/notes/42").await.0, 404);
+
+    let draft = serde_json::json!({"notetype_id": basic, "deck_id": did,
+        "fields": {"Front": "imati", "Back": "to have"}});
+    let (s, body) = ctx.post("/core/v1/notes/preview", draft.clone()).await;
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(body["renders"][0]["question_html"], "imati");
+    assert!(body["renders"][0].get("card_id").is_none());
+    let mut bad = draft;
+    bad["fields"] = serde_json::json!({"Nope": "x"});
+    let (s, body) = ctx.post("/core/v1/notes/preview", bad).await;
+    assert_eq!((s, body["code"].as_str()), (422, Some("validation_failed")));
+    assert_eq!(body["errors"][0]["pointer"], "/fields/Nope");
+    let (s, _) = ctx
+        .post("/core/v1/notes/preview", serde_json::json!({}))
+        .await;
+    assert_eq!(s, 400);
+
+    let (s, body) = ctx
+        .post(
+            "/core/v1/notes/duplicates",
+            serde_json::json!({"notetype_id": basic, "fields": {"Front": "biti"}}),
+        )
+        .await;
+    assert_eq!((s, ids(&body["note_ids"])), (200, vec![nid]));
 }
