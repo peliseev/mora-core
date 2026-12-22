@@ -49,6 +49,15 @@ pub fn not_found(detail: &str) -> Response {
     )
 }
 
+pub fn too_large(detail: &str) -> Response {
+    problem_with(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "too_large",
+        "Too large.",
+        Some(detail),
+    )
+}
+
 pub fn internal(detail: &str) -> Response {
     eprintln!("mora-core: internal error: {detail}");
     problem(

@@ -25,7 +25,8 @@ Modified for Mora, starting 2026-12-20:
   collection API (`/core/v1`) over a user's server collection: the day pack
   (a queue per top-level deck, built as Anki builds it when the deck is
   opened, with button intervals and FSRS state), the device's UTC offset
-  as the collection's `localOffset`.
+  as the collection's `localOffset`, and card renders (`render.rs`) with
+  sound and the type-in answer taken out of the HTML.
 - `rslib/src/scheduler/queue/mod.rs`: the queue iterator is visible inside
   rslib, for the day pack.
 - `rslib/src/mora/ops.rs` (new): the op log, the single write path of the
@@ -37,6 +38,9 @@ Modified for Mora, starting 2026-12-20:
   transaction, so that a repeated op is not applied twice. (SQLite commits
   the two files one after the other: a crash exactly in between can make a
   repeat apply again.)
+- `rslib/src/template.rs`, `rslib/src/notetype/render.rs`: a render may be
+  given its own text for `{{FrontSide}}`. `rslib/src/typeanswer.rs`: the
+  clean-up of the expected answer is visible inside rslib.
 - `rslib/src/scheduler/bury_and_suspend.rs`, `rslib/src/decks/name.rs`:
   three inner functions are visible inside rslib, for the op log.
 - `rslib/src/scheduler/answering/mora.rs` (new), `answering/mod.rs`,
@@ -99,6 +103,8 @@ conventions (errors, ids, time, the op log) are in its description. Built:
 |---|---|
 | `POST`, `GET /core/v1/collection` | Create from a template, info |
 | `GET /core/v1/today` | Day pack, `?deck_id=` for one exact queue |
+| `POST /core/v1/cards/render` | HTML of up to 200 cards |
+| `GET /core/v1/notetypes/{id}/css`, `GET /core/v1/media/{name}` | What a render refers to, with `ETag` |
 | `POST /core/v1/ops` | Op log: a result per op |
 
 - A user without `users/<uuid>/collection.anki2` gets 404 on every route
@@ -145,6 +151,25 @@ Op log details beyond the contract:
 - `op_id`s are kept in `core.db` without a time limit. The file stays when
   Anki uploads a whole collection over this one: a repeat of an op applied
   before that still answers `applied`.
+
+Render details beyond the contract:
+
+- `{{FrontSide}}` on the answer keeps the question's `[anki:play:q:N]`
+  markers, as in Anki: a sound of the question is listed once, with side `q`.
+- `media` also lists files the note type's CSS refers to (`_font.ttf`).
+- `[latex]` becomes the image Anki makes on the desktop
+  (`latex-<hash>.png`); the core makes no images itself.
+- A card whose template fails renders the error text, as in Anki.
+- `type:ci:` (ignore case) has no field in the contract and is dropped.
+- `scripts: strip` passes the HTML through an HTML parser (ammonia) and
+  keeps only elements that cannot run scripts: `<script>`, `<iframe>`,
+  `<object>`, forms and SVG animation go, and so do `on*` attributes and
+  `javascript:` URLs. `{{hint:…}}` becomes `<details>`, as it opens by a
+  script. The CSS is not touched.
+- Media names in the HTML are URL-encoded, as on the desktop
+  (`my%20image.png`); `media` has the names of the files (`my image.png`).
+- Over 32 MB of HTML in one response is 413 `too_large`: ask for fewer
+  cards.
 
 Anki sync (`/sync/*`, `/msync/*`) serves the collection of the user in
 `X-Mora-User`. The gateway checks Anki's host key and issues it on

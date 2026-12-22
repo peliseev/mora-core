@@ -118,6 +118,22 @@ impl Collection {
         browser: bool,
         partial_render: bool,
     ) -> Result<RenderCardOutput> {
+        self.render_card_with_front_side(note, card, nt, template, browser, partial_render, None)
+    }
+
+    /// As render_card(), with `front_side` for {{FrontSide}} instead of the
+    /// question.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_card_with_front_side(
+        &mut self,
+        note: &Note,
+        card: &Card,
+        nt: &Notetype,
+        template: &CardTemplate,
+        browser: bool,
+        partial_render: bool,
+        front_side: Option<&str>,
+    ) -> Result<RenderCardOutput> {
         let mut field_map = note.fields_map(&nt.fields);
 
         self.add_special_fields(&mut field_map, note, card, nt, template)?;
@@ -146,6 +162,7 @@ impl Collection {
             browser,
             tr: &self.tr,
             partial_render,
+            front_side,
         })?;
         Ok(RenderCardOutput {
             qnodes: response.qnodes,

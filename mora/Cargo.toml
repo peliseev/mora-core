@@ -16,6 +16,7 @@ name = "mora-core"
 anki = { workspace = true, features = ["rustls"] }
 axum.workspace = true
 chrono.workspace = true
+mime_guess.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

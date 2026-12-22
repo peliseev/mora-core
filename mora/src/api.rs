@@ -10,8 +10,15 @@ use std::time::Duration;
 use anki::collection::Collection;
 use anki::sync::http_server::mora::MoraOpen;
 use anki::sync::http_server::SimpleServer;
+use axum::body::Bytes;
+use axum::extract::DefaultBodyLimit;
+use axum::extract::FromRequest;
 use axum::extract::FromRequestParts;
+use axum::extract::Request;
+use axum::http::header;
 use axum::http::request::Parts;
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::get;
 use axum::routing::post;
@@ -20,11 +27,15 @@ use axum::Router;
 use crate::collection;
 use crate::ops;
 use crate::problem;
+use crate::render;
 use crate::today;
 
 /// How long an operation waits for an Anki sync session before
 /// `collection_busy` (the contract says 10 s).
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The gateway passes on bodies up to 8 MiB.
+const MAX_BODY_BYTES: usize = 9 * 1024 * 1024;
 
 /// The device's UTC offset range in `X-Mora-Utc-Offset`, minutes east.
 const UTC_OFFSET_RANGE: std::ops::RangeInclusive<i32> = -720..=840;
@@ -44,7 +55,17 @@ pub fn router(core: CoreState) -> Router {
                 .delete(crate::not_implemented),
         )
         .route("/core/v1/today", get(today::get_today))
+        .route("/core/v1/cards/render", post(render::render_cards))
+        .route(
+            "/core/v1/notetypes/{notetype_id}/css",
+            get(render::get_notetype_css),
+        )
+        .route(
+            "/core/v1/media/{name}",
+            get(render::get_media).put(crate::not_implemented),
+        )
         .route("/core/v1/ops", post(ops::apply_ops))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(core)
 }
 
@@ -92,6 +113,45 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
         };
         Ok(Caller { user, utc_offset })
     }
+}
+
+/// The request body; one over the limit is `413 too_large`.
+pub struct Body(pub Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for Body {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        Bytes::from_request(req, state)
+            .await
+            .map(Body)
+            .map_err(|e| {
+                if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    problem::too_large("The body is over the limit.")
+                } else {
+                    problem::invalid_request(&e.body_text())
+                }
+            })
+    }
+}
+
+/// An Anki id in a path; anything else names nothing.
+pub fn path_id(id: &str) -> Result<i64, Response> {
+    id.parse::<i64>()
+        .ok()
+        .filter(|id| *id >= 1)
+        .ok_or_else(|| problem::not_found("No such id."))
+}
+
+/// Whether `If-None-Match` holds `tag` (with its quotes).
+pub fn etag_matches(headers: &HeaderMap, tag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == tag)
 }
 
 impl Core {

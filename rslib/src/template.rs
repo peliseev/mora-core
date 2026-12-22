@@ -585,6 +585,8 @@ pub struct RenderCardRequest<'a> {
     pub browser: bool,
     pub tr: &'a I18n,
     pub partial_render: bool,
+    /// Rendered for {{FrontSide}} instead of the question.
+    pub front_side: Option<&'a str>,
 }
 
 pub struct RenderCardResponse {
@@ -604,6 +606,7 @@ pub fn render_card(
         browser,
         tr,
         partial_render: partial_for_python,
+        front_side,
     }: RenderCardRequest<'_>,
 ) -> Result<RenderCardResponse> {
     // prepare context
@@ -650,6 +653,8 @@ pub fn render_card(
     // answer side
     context.frontside = if context.partial_for_python {
         Some("")
+    } else if front_side.is_some() {
+        front_side
     } else {
         let Some(RenderedNode::Text { text }) = &qnodes.first() else {
             invalid_input!("should not happen: first node not text");
@@ -1338,6 +1343,7 @@ mod test {
             browser: false,
             tr: &tr,
             partial_render: true,
+            front_side: None,
         };
         let response = super::render_card(req.clone()).unwrap();
         assert_eq!(

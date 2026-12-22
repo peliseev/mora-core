@@ -4,7 +4,6 @@
 //! `POST /core/v1/ops`: the op log, see rslib's `mora::ops`.
 
 use anki::sync::http_server::mora::MoraOpen;
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::response::IntoResponse;
 use axum::response::Response;
@@ -13,6 +12,7 @@ use chrono::DateTime;
 use serde_json::json;
 use serde_json::Value;
 
+use crate::api::Body;
 use crate::api::Caller;
 use crate::api::CoreState;
 use crate::collection::parse_json;
@@ -24,7 +24,7 @@ const MAX_OPS: usize = 500;
 pub async fn apply_ops(
     State(core): State<CoreState>,
     caller: Caller,
-    body: Bytes,
+    Body(body): Body,
 ) -> Result<Response, Response> {
     let body: Value = parse_json(&body)?;
     let ops = check_ops(&body).map_err(|e| problem::invalid_request(&e))?;

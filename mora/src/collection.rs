@@ -9,7 +9,6 @@ use std::path::Path;
 use anki::mora::mora_time;
 use anki::mora::MoraCollectionInfo;
 use anki::sync::http_server::mora::MoraOpen;
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -18,6 +17,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::api::Body;
 use crate::api::Caller;
 use crate::api::CoreState;
 use crate::problem;
@@ -34,7 +34,7 @@ struct CreateCollection {
 pub async fn create_collection(
     State(core): State<CoreState>,
     caller: Caller,
-    body: Bytes,
+    Body(body): Body,
 ) -> Result<Response, Response> {
     let req: CreateCollection = parse_json(&body)?;
     if !TEMPLATES.contains(&req.template.as_str()) {
