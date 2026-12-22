@@ -12,8 +12,14 @@
 //! collection, attached to the collection's connection, and written in the
 //! same transaction as the change. A repeat returns the first result; the
 //! same `op_id` with another body (compared without `at`) is rejected.
+//!
+//! An op that cannot be applied is `rejected`, whatever the reason: an error
+//! for the whole batch makes the caller send it again, and an op that fails
+//! each time would hold back every later op of the device. Only what may
+//! pass on a retry (the database, the disk) fails the batch.
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 
 use chrono::DateTime;
 use rusqlite::OptionalExtension;
@@ -132,23 +138,44 @@ impl Collection {
     pub fn mora_apply_ops(&mut self, ops: &[Value]) -> Result<Vec<MoraOpResult>> {
         self.mora_attach_core_db()?;
         let now = TimestampMillis::now();
-        ops.iter().map(|op| self.mora_apply_op(op, now)).collect()
+        ops.iter()
+            .map(|op| {
+                let result = self.mora_apply_op(op, now);
+                // Nobody undoes on the server; the steps would keep whole
+                // deleted decks in memory.
+                self.discard_undo_and_study_queues();
+                result
+            })
+            .collect()
     }
 
     fn mora_apply_op(&mut self, op: &Value, now: TimestampMillis) -> Result<MoraOpResult> {
-        let op_id = op["op_id"].as_str().unwrap_or_default().to_string();
-        let body = canonical_without_at(op);
-        if let Some((seen_body, result)) = self.mora_seen_op(&op_id)? {
+        let sent_id = op["op_id"].as_str().unwrap_or_default();
+        let mut result = self.mora_apply_op_once(&sent_id.to_ascii_lowercase(), op, now)?;
+        result.op_id = sent_id.to_string();
+        Ok(result)
+    }
+
+    fn mora_apply_op_once(
+        &mut self,
+        op_id: &str,
+        op: &Value,
+        now: TimestampMillis,
+    ) -> Result<MoraOpResult> {
+        let body = canonical_body(op);
+        if let Some((seen_body, result)) = self.mora_seen_op(op_id)? {
             return Ok(if seen_body == body {
                 result
             } else {
-                Outcome::rejected("op_id_reused").with_id(&op_id)
+                Outcome::rejected("op_id_reused").with_id(op_id)
             });
         }
         let at = op["at"]
             .as_str()
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|t| t.timestamp_millis())
+            // Before 1970 there are no valid mtimes or review ids.
+            .filter(|ms| *ms > 0)
             .map(|ms| {
                 if ms > now.0 + MAX_CLOCK_AHEAD_MS {
                     now
@@ -158,35 +185,48 @@ impl Collection {
             });
         let parsed = serde_json::from_value::<RawOp>(op.clone()).ok();
         let (Some(at), Some(parsed)) = (at, parsed) else {
-            return self.mora_record(&op_id, &body, Outcome::rejected("invalid"));
+            return self.mora_record(op_id, &body, Outcome::rejected("invalid"));
         };
         let Some(kind) = undo_op(&parsed.kind) else {
-            return self.mora_record(&op_id, &body, Outcome::rejected("invalid"));
+            return self.mora_record(op_id, &body, Outcome::rejected("invalid"));
         };
+        let mut rejected = None;
         let res = self.transact(kind, |col| {
             let outcome = match col.mora_op_inner(&parsed, at) {
                 Ok(res) => res,
-                // The transaction is kept: nothing was changed before a
-                // rejection.
-                Err(OpError::Reject(Reject(reason))) => Outcome::rejected(reason),
                 Err(OpError::Anki(e)) => return Err(e),
+                Err(OpError::Reject(Reject(reason))) => {
+                    rejected = Some(reason);
+                    // Any error rolls the transaction back.
+                    return Err(AnkiError::Interrupted);
+                }
             };
-            let result = outcome.with_id(&op_id);
-            col.mora_store_op(&op_id, &body, &result)?;
+            let result = outcome.with_id(op_id);
+            col.mora_store_op(op_id, &body, &result)?;
             Ok(result)
         });
-        match res {
-            Ok(out) => Ok(out.output),
-            // rslib refused the change (an empty note, a bad name): rolled
-            // back, and final for the client.
-            Err(AnkiError::NotFound { .. }) => {
-                self.mora_record(&op_id, &body, Outcome::rejected("not_found"))
-            }
-            Err(AnkiError::InvalidInput { .. }) => {
-                self.mora_record(&op_id, &body, Outcome::rejected("invalid"))
-            }
-            Err(e) => Err(e),
-        }
+        let reason = match (res, rejected) {
+            (Ok(out), _) => return Ok(out.output),
+            (Err(_), Some(reason)) => reason,
+            (Err(e), None) => match e {
+                AnkiError::DbError { .. }
+                | AnkiError::FileIoError { .. }
+                | AnkiError::Interrupted
+                | AnkiError::CollectionNotOpen => return Err(e),
+                AnkiError::NotFound { .. } => "not_found",
+                AnkiError::InvalidInput { .. } => "invalid",
+                // A filtered parent deck, a broken template, bad FSRS
+                // parameters: worth a look in the log.
+                other => {
+                    eprintln!(
+                        "mora-core: op {op_id} ({}) rejected: {other:?}",
+                        parsed.kind
+                    );
+                    "invalid"
+                }
+            },
+        };
+        self.mora_record(op_id, &body, Outcome::rejected(reason))
     }
 
     fn mora_op_inner(&mut self, op: &RawOp, at: TimestampMillis) -> OpResult {
@@ -341,12 +381,12 @@ impl Collection {
         if self.storage.get_deck_id(name.as_native_str())?.is_some() {
             return reject("already_exists");
         }
+        let before = self.storage.get_all_decks()?;
         let mut deck = Deck::new_normal();
         deck.name = name;
         let usn = self.usn()?;
         self.add_deck_inner(&mut deck, usn)?;
-        deck.mtime_secs = at;
-        self.storage.update_deck(&deck)?;
+        self.mora_stamp_changed_decks(before, at)?;
         Ok(Outcome {
             deck_id: Some(deck.id.0),
             ..Outcome::applied()
@@ -363,14 +403,28 @@ impl Collection {
             Some(did) if did != original.id => return reject("already_exists"),
             _ => {}
         }
+        let before = self.storage.get_all_decks()?;
         let mut deck = original.clone();
         deck.name = name;
         let usn = self.usn()?;
         self.update_deck_inner(&mut deck, original, usn)?;
-        let mut saved = self.storage.get_deck(deck.id)?.or_not_found(deck.id)?;
-        saved.mtime_secs = at;
-        self.storage.update_deck(&saved)?;
+        self.mora_stamp_changed_decks(before, at)?;
         Ok(Outcome::applied())
+    }
+
+    /// Stamps with `at` the decks that differ from `before` (all decks
+    /// before the op): the op's own deck, renamed subdecks, new parents.
+    fn mora_stamp_changed_decks(&mut self, before: Vec<Deck>, at: TimestampSecs) -> Result<()> {
+        self.mora_stamp_decks(&before, at)?;
+        let known: HashSet<DeckId> = before.into_iter().map(|d| d.id).collect();
+        for mut deck in self.storage.get_all_decks()? {
+            if !known.contains(&deck.id) {
+                deck.mtime_secs = at;
+                self.storage.update_deck(&deck)?;
+                self.state.deck_cache.remove(&deck.id);
+            }
+        }
+        Ok(())
     }
 
     fn mora_op_card(&mut self, op: &RawOp) -> std::result::Result<Card, OpError> {
@@ -536,12 +590,14 @@ fn undo_op(kind: &str) -> Option<Op> {
     })
 }
 
-/// The op as text with sorted keys and without `at`: a retry may shift `at`
-/// (the gateway's clock correction) and must still match.
-fn canonical_without_at(op: &Value) -> String {
+/// The op as text with sorted keys, without `op_id` (the key itself) and
+/// `at`: a retry may shift `at` (the gateway's clock correction) and must
+/// still match.
+fn canonical_body(op: &Value) -> String {
     let mut op = op.clone();
     if let Some(map) = op.as_object_mut() {
         map.remove("at");
+        map.remove("op_id");
     }
     canonical(&op)
 }
@@ -572,6 +628,8 @@ mod test {
     use super::*;
     use crate::card::CardType;
     use crate::collection::CollectionBuilder;
+    use crate::deckconfig::DeckConfig;
+    use crate::deckconfig::DeckConfigId;
     use crate::search::SortMode;
 
     const HOUR: i64 = 3600;
@@ -930,5 +988,149 @@ mod test {
                 ("rejected", Some("not_found")),
             ]
         );
+    }
+
+    fn set_config(col: &mut Collection, change: impl FnOnce(&mut DeckConfig)) {
+        let mut conf = col
+            .storage
+            .get_deck_config(DeckConfigId(1))
+            .unwrap()
+            .unwrap();
+        change(&mut conf);
+        col.storage.update_deck_conf(&conf).unwrap();
+    }
+
+    #[test]
+    fn edit_after_an_answer_that_made_a_leech_is_applied() {
+        let mut ctx = Ctx::new();
+        let (nid, cid) = ctx.note("Serbian", "dobar dan");
+        set_config(&mut ctx.col, |c| c.inner.leech_threshold = 1);
+        let mut card = ctx.card(cid);
+        card.ctype = CardType::Review;
+        card.queue = CardQueue::Review;
+        card.interval = 10;
+        card.ease_factor = 2500;
+        ctx.col.storage.update_card(&card).unwrap();
+        let res = ctx.apply(vec![
+            json!({"op_id": op_id(1), "type": "card.answer", "at": at(ago(2)),
+                   "card_id": cid.0, "rating": "again", "taken_ms": 1000}),
+            json!({"op_id": op_id(2), "type": "note.update", "at": at(ago(1)),
+                   "note_id": nid.0, "fields": {"Back": "good day"}}),
+        ]);
+        assert_eq!(status(&res[0]), ("applied", None));
+        assert_eq!(status(&res[1]), ("applied", None));
+        let note = ctx.col.storage.get_note(nid).unwrap().unwrap();
+        assert_eq!(note.tags, ["leech"]);
+        assert_eq!(note.fields()[1], "good day");
+        assert_eq!(note.mtime.0, ago(1));
+    }
+
+    #[test]
+    fn changes_after_an_answer_do_not_lose_to_its_side_effects() {
+        let mut ctx = Ctx::new();
+        set_config(&mut ctx.col, |c| c.inner.bury_new = true);
+        let did = ctx
+            .col
+            .get_or_create_normal_deck("Serbian::Verbs")
+            .unwrap()
+            .id;
+        let mut decks = ctx.col.storage.get_all_decks().unwrap();
+        for deck in &mut decks {
+            deck.mtime_secs = ctx.old;
+            ctx.col.storage.update_deck(deck).unwrap();
+        }
+        let nt = ctx
+            .col
+            .get_notetype_by_name("Basic (and reversed card)")
+            .unwrap()
+            .unwrap();
+        let mut note = nt.new_note();
+        note.set_field(0, "a").unwrap();
+        note.set_field(1, "b").unwrap();
+        ctx.col.add_note(&mut note, did).unwrap();
+        let mut cids = vec![];
+        for mut card in ctx.col.storage.all_cards_of_note(note.id).unwrap() {
+            card.mtime = ctx.old;
+            ctx.col.storage.update_card(&card).unwrap();
+            cids.push(card.id);
+        }
+        // An answer from today: only it buries and counts.
+        let t = TimestampSecs::now().0 - 2;
+        let res = ctx.one(
+            json!({"op_id": op_id(1), "type": "card.answer", "at": at(t),
+            "card_id": cids[0].0, "rating": "good", "taken_ms": 1000}),
+        );
+        assert_eq!(status(&res), ("applied", None));
+        assert_eq!(ctx.card(cids[1]).queue, CardQueue::SchedBuried);
+        assert_eq!(ctx.card(cids[1]).mtime.0, t);
+        for name in ["Serbian", "Serbian\x1fVerbs"] {
+            let deck = ctx.col.storage.get_deck_by_name(name).unwrap().unwrap();
+            assert_eq!(deck.common.new_studied, 1);
+            assert_eq!(deck.mtime_secs.0, t, "{name}");
+        }
+        let res = ctx.apply(vec![
+            json!({"op_id": op_id(2), "type": "card.answer", "at": at(t + 1),
+                   "card_id": cids[1].0, "rating": "good", "taken_ms": 1000}),
+            json!({"op_id": op_id(3), "type": "deck.rename", "at": at(t + 1),
+                   "deck_id": did.0, "name": "Serbian::Glagoli"}),
+        ]);
+        assert_eq!(status(&res[0]), ("applied", None));
+        assert_eq!(ctx.card(cids[1]).ctype, CardType::Learn);
+        assert_eq!(status(&res[1]), ("applied", None));
+    }
+
+    #[test]
+    fn an_op_that_always_fails_is_rejected_and_the_batch_goes_on() {
+        let mut ctx = Ctx::new();
+        let (_, cid) = ctx.note("Serbian", "x");
+        let mut cram = Deck::new_filtered();
+        cram.name = NativeDeckName::from_human_name("Cram");
+        ctx.col.add_deck(&mut cram).unwrap();
+        let decks = ctx.col.storage.get_all_decks().unwrap().len();
+        let batch = vec![
+            json!({"op_id": op_id(1), "type": "deck.create", "at": at(ago(1)),
+                   "name": "Cram::Sub"}),
+            json!({"op_id": op_id(2), "type": "card.flag", "at": at(ago(1)),
+                   "card_id": cid.0, "flag": 1}),
+        ];
+        let res = ctx.apply(batch.clone());
+        assert_eq!(status(&res[0]), ("rejected", Some("invalid")));
+        assert_eq!(status(&res[1]), ("applied", None));
+        assert_eq!(ctx.col.storage.get_all_decks().unwrap().len(), decks);
+        assert_eq!(ctx.apply(batch), res);
+    }
+
+    #[test]
+    fn rename_stamps_only_what_it_changed() {
+        let mut ctx = Ctx::new();
+        ctx.note("Serbian", "x");
+        ctx.note("Serbian::Verbs", "y");
+        let did = ctx.col.get_deck_id("Serbian").unwrap().unwrap();
+        let sub = ctx.col.get_deck_id("Serbian::Verbs").unwrap().unwrap();
+        let mtime = |ctx: &Ctx, did| ctx.col.storage.get_deck(did).unwrap().unwrap().mtime_secs;
+        let rename = |n: u32, name: &str| {
+            json!({"op_id": op_id(n), "type": "deck.rename", "at": at(ago(1)),
+                   "deck_id": did.0, "name": name})
+        };
+        assert_eq!(status(&ctx.one(rename(1, "Serbian"))), ("applied", None));
+        assert_eq!(mtime(&ctx, did), ctx.old, "the same name changes nothing");
+        assert_eq!(status(&ctx.one(rename(2, "Srpski"))), ("applied", None));
+        assert_eq!(mtime(&ctx, did).0, ago(1));
+        assert_eq!(mtime(&ctx, sub).0, ago(1));
+    }
+
+    #[test]
+    fn op_id_ignores_case_and_at_must_be_after_1970() {
+        let mut ctx = Ctx::new();
+        let (_, cid) = ctx.note("Serbian", "x");
+        let flag = |id: &str, at: &str| json!({"op_id": id, "type": "card.flag", "at": at, "card_id": cid.0, "flag": 1});
+        let first = ctx.one(flag(&op_id(10), &at(ago(1))));
+        let upper = op_id(10).to_uppercase();
+        let again = ctx.one(flag(&upper, &at(ago(1))));
+        assert_eq!(status(&first), ("applied", None));
+        assert_eq!(status(&again), ("applied", None));
+        assert_eq!(again.op_id, upper, "as sent");
+        let res = ctx.one(flag(&op_id(11), "0001-01-01T00:00:00Z"));
+        assert_eq!(status(&res), ("rejected", Some("invalid")));
     }
 }

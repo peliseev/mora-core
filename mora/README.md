@@ -128,6 +128,14 @@ Op log details beyond the contract:
 - `note.add` refuses an empty first field or a broken cloze, as the Anki
   editor does (`invalid`); a duplicate is added.
 - `card.unsuspend` of a card that is not suspended changes nothing.
+- What an answer changes besides its card (deck counters, buried siblings,
+  the leech tag) gets the answer's time as `mtime` too, unless the object
+  was changed later: the user's next change does not lose to it.
+- An op that rslib refuses for any reason is `rejected`. Only a database or
+  disk error fails the batch (500), and the batch can be sent again.
+- `op_id`s are kept in `core.db` without a time limit. The file stays when
+  Anki uploads a whole collection over this one: a repeat of an op applied
+  before that still answers `applied`.
 
 Anki sync (`/sync/*`, `/msync/*`) serves the collection of the user in
 `X-Mora-User`. The gateway checks Anki's host key and issues it on

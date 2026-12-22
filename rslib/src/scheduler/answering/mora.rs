@@ -103,8 +103,15 @@ impl Collection {
         // from an earlier day must not reset the deck's day or hide
         // siblings for the rest of today.
         if updater.timing.days_elapsed >= today {
+            let deck = updater.deck.clone();
+            let mut decks = self.storage.parent_decks(&deck)?;
+            decks.push(deck);
             self.update_deck_stats_from_answer(usn, &card_answer, &updater, original.queue)?;
+            self.mora_stamp_decks(&decks, at)?;
+
+            let siblings = self.storage.all_cards_of_note(original.note_id)?;
             self.maybe_bury_siblings(&original, &updater.config)?;
+            self.mora_stamp_buried(&siblings, at)?;
         }
 
         let mut card = updater.into_card();
@@ -118,10 +125,51 @@ impl Collection {
         self.storage.update_card(&card)?;
 
         if next.leeched() {
+            let before = self.storage.get_note(card.note_id)?;
             self.add_leech_tag(card.note_id)?;
+            let saved = self.storage.get_note(card.note_id)?;
+            if let (Some(before), Some(mut saved)) = (before, saved) {
+                if saved.tags != before.tags {
+                    saved.mtime = before.mtime.max(at);
+                    self.storage.update_note(&saved)?;
+                }
+            }
         }
         // Queues built before this answer are stale.
         self.clear_study_queues();
+        Ok(())
+    }
+
+    // What an answer changes besides its card (deck counters, buried
+    // siblings, the leech tag) upstream stamps with the current time. A
+    // change the user made after the answer, but which arrives with it or
+    // later, would then lose to it. These get the answer's time instead, and
+    // never one earlier than they had.
+
+    /// `before`: the decks as they were before a change at `at`.
+    pub(crate) fn mora_stamp_decks(&mut self, before: &[Deck], at: TimestampSecs) -> Result<()> {
+        for old in before {
+            if let Some(mut saved) = self.storage.get_deck(old.id)? {
+                if saved != *old {
+                    saved.mtime_secs = old.mtime_secs.max(at);
+                    self.storage.update_deck(&saved)?;
+                    self.state.deck_cache.remove(&old.id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `before`: the note's cards as they were before sibling burying.
+    fn mora_stamp_buried(&mut self, before: &[Card], at: TimestampSecs) -> Result<()> {
+        for old in before {
+            if let Some(mut saved) = self.storage.get_card(old.id)? {
+                if saved != *old {
+                    saved.mtime = old.mtime.max(at);
+                    self.storage.update_card(&saved)?;
+                }
+            }
+        }
         Ok(())
     }
 
