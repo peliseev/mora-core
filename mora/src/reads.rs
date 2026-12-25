@@ -36,6 +36,21 @@ pub async fn list_decks(
     Ok(Json(json!({ "decks": decks })).into_response())
 }
 
+pub async fn get_deck_settings(
+    State(core): State<CoreState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> Result<Response, Response> {
+    let id = DeckId(path_id(&id)?);
+    let settings = core
+        .with_col(&caller.ignore_offset(), MoraOpen::Existing, move |col| {
+            col.mora_deck_settings(id)
+        })
+        .await?
+        .ok_or_else(|| problem::not_found("No such deck, or a filtered one."))?;
+    Ok(Json(settings).into_response())
+}
+
 pub async fn list_notetypes(
     State(core): State<CoreState>,
     caller: Caller,

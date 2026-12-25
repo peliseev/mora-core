@@ -10,13 +10,12 @@ use std::collections::HashSet;
 use anki_proto::notes::note_fields_check_response::State as NoteFieldsState;
 use serde::Serialize;
 
+use super::history::mora_card_queue;
 use super::pack::mora_notetype;
-use super::pack::mora_queue_name;
 use super::pack::MoraNote;
 use super::pack::MoraNotetype;
 use super::render::MoraRender;
 use super::render::RenderBudget;
-use crate::card::CardQueue;
 use crate::notes::field_checksum;
 use crate::notetype::CardGenContext;
 use crate::prelude::*;
@@ -80,11 +79,7 @@ impl Collection {
                     card_id: card.id.0,
                     ord: card.template_idx,
                     deck_id: card.deck_id.0,
-                    queue: match card.queue {
-                        CardQueue::Suspended => "suspended",
-                        CardQueue::SchedBuried | CardQueue::UserBuried => "buried",
-                        _ => mora_queue_name(&card),
-                    },
+                    queue: mora_card_queue(&card),
                     render_key: self.mora_render_key(&card)?,
                 })
             })

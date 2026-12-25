@@ -395,35 +395,55 @@ paths:
                     type: array
                     items: {$ref: '#/components/schemas/AnkiId'}
 
-  /core/v1/notes:
+  /core/v1/cards:
     get:
-      tags: [Notes, Sketch]
-      operationId: searchNotes
-      summary: Search notes with Anki search syntax
-      x-mora-status: sketch
+      tags: [Notes]
+      operationId: searchCards
+      summary: Search cards, each with its recent answers
+      description: |
+        Filters are combined with "and"; without filters, all cards. Newest
+        cards first.
       parameters:
-        - name: q
+        - name: text
           in: query
-          required: true
+          description: |
+            Part of any field, as the user sees it: HTML is not searched, case
+            and diacritics do not matter (`kuca` finds `Kuća`).
           schema: {type: string}
-          examples:
-            tag:
-              value: 'tag:sr::A1 is:due'
+        - name: state
+          in: query
+          schema: {$ref: '#/components/schemas/CardStateFilter'}
+        - name: tag
+          in: query
+          description: A tag with its subtags, `sr` finds `sr::A1`.
+          schema: {type: string}
+        - name: deck_id
+          in: query
+          description: A deck with its subdecks. Without it, the whole collection.
+          schema: {$ref: '#/components/schemas/AnkiId'}
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Cursor'
       responses:
         '200':
-          description: A page of notes.
+          description: A page of cards.
           content:
             application/json:
               schema:
                 type: object
-                required: [items]
+                required: [total, items]
                 properties:
+                  total:
+                    type: integer
+                    description: Cards found, on all pages.
                   items:
                     type: array
-                    items: {$ref: '#/components/schemas/NoteDetail'}
-                  next_cursor: {type: string}
+                    items: {$ref: '#/components/schemas/CardHistory'}
+                  next_cursor:
+                    type: string
+                    description: Absent on the last page.
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Busy'}
 
   /core/v1/decks:
     get:
@@ -447,32 +467,32 @@ paths:
                     items: {$ref: '#/components/schemas/Deck'}
         '503': {$ref: '#/components/responses/Busy'}
 
-  /core/v1/presets/{preset_id}:
-    parameters:
-      - name: preset_id
-        in: path
-        required: true
-        schema: {$ref: '#/components/schemas/AnkiId'}
+  /core/v1/decks/{deck_id}/settings:
     get:
-      tags: [Sketch]
-      operationId: getPreset
-      summary: Deck preset settings
-      x-mora-status: sketch
+      tags: [Decks]
+      operationId: getDeckSettings
+      summary: Study settings of a deck
+      description: |
+        The values in force for this deck: its own ones, set for one deck in
+        Anki, or else those of its preset. Limits set in Anki for today only
+        are left out. Changed by the `deck.update_settings` op.
+      parameters:
+        - name: deck_id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/AnkiId'}
       responses:
         '200':
-          description: Preset.
+          description: Settings.
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/Preset'}
-    put:
-      tags: [Sketch]
-      operationId: updatePreset
-      summary: Update a preset
-      description: Becomes the `preset.update` log op once settings work starts.
-      x-mora-status: sketch
-      responses:
-        '200':
-          description: Preset.
+              schema: {$ref: '#/components/schemas/DeckSettings'}
+        '404':
+          description: No such deck, or a filtered deck, which has no settings.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503': {$ref: '#/components/responses/Busy'}
 
   /core/v1/presets/{preset_id}/optimize:
     post:
@@ -494,24 +514,31 @@ paths:
 
   /core/v1/stats:
     get:
-      tags: [Sketch]
+      tags: [Study]
       operationId: getStats
-      summary: Summary for a period, forecast, problem cards
-      description: What `anki_tutor/stats.py` computes today.
-      x-mora-status: sketch
+      summary: How a deck was studied over the last days
+      description: |
+        The deck with its subdecks. Days are Anki days: they start at the
+        rollover hour (4:00 by default) in the UTC offset last stored in the
+        collection.
       parameters:
-        - name: from
-          in: query
-          schema: {type: string, format: date}
-        - name: to
-          in: query
-          schema: {type: string, format: date}
         - name: deck_id
           in: query
+          required: true
           schema: {$ref: '#/components/schemas/AnkiId'}
+        - name: days
+          in: query
+          description: Length of the period, today included.
+          schema: {type: integer, minimum: 1, maximum: 365, default: 7}
       responses:
         '200':
-          description: Statistics.
+          description: Summary.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeckStats'}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Busy'}
 
   /core/v1/imports:
     post:
@@ -1027,6 +1054,115 @@ components:
                     enum: [new, learning, review, relearning, suspended, buried]
                   render_key: {type: string}
 
+    CardStateFilter:
+      type: string
+      description: |
+        `learning` includes relearning. `young` and `mature` are cards in
+        review with an interval under 21 days and from 21 days on, Anki's own
+        line. `struggling`: answered `again` in the last 14 days, or forgotten
+        3 times or more, or tagged `leech`. Suspended cards are only in
+        `suspended`.
+      enum: [new, learning, young, mature, suspended, struggling]
+
+    CardHistory:
+      type: object
+      description: A card as a teacher needs it, its text and how its answers went.
+      required: [card_id, note_id, notetype_id, deck_id, ord, fields, tags, queue, interval_days, lapses, last_answers]
+      properties:
+        card_id: {$ref: '#/components/schemas/AnkiId'}
+        note_id: {$ref: '#/components/schemas/AnkiId'}
+        notetype_id: {$ref: '#/components/schemas/AnkiId'}
+        deck_id:
+          description: The home deck, also while the card is in a filtered deck.
+          $ref: '#/components/schemas/AnkiId'
+        ord:
+          type: integer
+          description: Template or cloze deletion number.
+        fields: {$ref: '#/components/schemas/Fields'}
+        tags:
+          type: array
+          items: {type: string}
+        queue:
+          type: string
+          enum: [new, learning, review, relearning, suspended, buried]
+        interval_days:
+          type: integer
+          description: Current interval; 0 until the card leaves learning.
+        lapses:
+          type: integer
+          description: Times the card was forgotten after it was learned.
+        last_answers:
+          type: array
+          description: Up to 5 last answers, the latest one last.
+          maxItems: 5
+          items:
+            type: object
+            required: [at, rating]
+            properties:
+              at: {type: string, format: date-time}
+              rating: {$ref: '#/components/schemas/Rating'}
+
+    DeckStats:
+      type: object
+      required: [from, to, days, reviews, introduced, struggling]
+      properties:
+        from: {type: string, format: date}
+        to:
+          type: string
+          format: date
+          description: Today, as an Anki day.
+        days:
+          type: array
+          description: Days with answers, in order; the other days were skipped.
+          items:
+            type: object
+            required: [date, answers, again, new_cards, taken_ms]
+            properties:
+              date: {type: string, format: date}
+              answers: {type: integer}
+              again: {type: integer, description: Answers `again` among them.}
+              new_cards: {type: integer, description: Cards answered for the first time ever.}
+              taken_ms: {type: integer, format: int64}
+        reviews:
+          type: object
+          description: |
+            Reviews of learned cards in the period. The share of correct
+            answers is `passed / total`; learning steps do not count.
+          required: [total, passed]
+          properties:
+            total: {type: integer}
+            passed: {type: integer, description: Answered other than `again`.}
+        introduced:
+          description: Cards first answered in the period, the latest first; up to 40.
+          $ref: '#/components/schemas/CardSample'
+        struggling:
+          description: |
+            Cards of the `struggling` state now, whatever the period: most
+            often failed in the last 14 days first; up to 20.
+          $ref: '#/components/schemas/CardSample'
+
+    CardSample:
+      type: object
+      required: [total, cards]
+      properties:
+        total: {type: integer, description: How many there are; `cards` may hold fewer.}
+        cards:
+          type: array
+          items: {$ref: '#/components/schemas/CardHistory'}
+
+    DeckSettings:
+      type: object
+      required: [new_per_day, reviews_per_day, fsrs_enabled, desired_retention]
+      properties:
+        new_per_day: {type: integer}
+        reviews_per_day: {type: integer}
+        fsrs_enabled:
+          type: boolean
+          description: One switch for the whole collection.
+        desired_retention:
+          type: [number, 'null']
+          description: The share of cards FSRS aims to have remembered. `null` when FSRS is off.
+
     NoteDraft:
       type: object
       required: [notetype_id, deck_id, fields]
@@ -1344,6 +1480,28 @@ components:
             deck_id: {$ref: '#/components/schemas/AnkiId'}
           description: Deletes the deck with its subdecks and cards, as Anki does. The core takes a snapshot first.
 
+    DeckUpdateSettingsOp:
+      allOf:
+        - $ref: '#/components/schemas/OpBase'
+        - type: object
+          required: [deck_id]
+          properties:
+            type: {const: deck.update_settings}
+            deck_id: {$ref: '#/components/schemas/AnkiId'}
+            new_per_day: {type: integer, minimum: 0, maximum: 9999}
+            reviews_per_day: {type: integer, minimum: 0, maximum: 9999}
+            desired_retention: {type: number, minimum: 0.8, maximum: 0.95}
+          description: |
+            At least one setting; the others stay as they are. Decks outside
+            this one keep their settings: if they share its preset, the deck
+            gets a copy of the preset, together with those of its subdecks
+            that are on the same preset. A subdeck with a preset or a value of
+            its own keeps it.
+
+            With FSRS off, `desired_retention` is not changed: the op is
+            `applied` with reason `fsrs_off`. A new `desired_retention` counts
+            from the next answer of each card, due dates do not move.
+
     CoreOp:
       oneOf:
         - $ref: '#/components/schemas/CardAnswerOp'
@@ -1356,6 +1514,7 @@ components:
         - $ref: '#/components/schemas/DeckCreateOp'
         - $ref: '#/components/schemas/DeckRenameOp'
         - $ref: '#/components/schemas/DeckDeleteOp'
+        - $ref: '#/components/schemas/DeckUpdateSettingsOp'
       discriminator:
         propertyName: type
         mapping:
@@ -1369,6 +1528,7 @@ components:
           deck.create: '#/components/schemas/DeckCreateOp'
           deck.rename: '#/components/schemas/DeckRenameOp'
           deck.delete: '#/components/schemas/DeckDeleteOp'
+          deck.update_settings: '#/components/schemas/DeckUpdateSettingsOp'
 
     OpResult:
       type: object
@@ -1389,7 +1549,9 @@ components:
             For `superseded`: `changed_later`. For `rejected`: `not_found`,
             `unknown_field`, `invalid`, `op_id_reused`, `limit_exceeded`,
             `already_exists` (`deck.create`, `deck.rename`: a deck with that
-            name exists).
+            name exists). For `applied`: `fsrs_off`
+            (`deck.update_settings`: FSRS is off, so `desired_retention` was
+            left as it was; the other settings are applied).
             The list is open.
         note_id:
           description: For `note.add`.
@@ -1401,6 +1563,13 @@ components:
         deck_id:
           description: For `deck.create`.
           $ref: '#/components/schemas/AnkiId'
+        deck_settings:
+          type: object
+          description: For `deck.update_settings`, the deck's settings before and after the op.
+          required: [before, after]
+          properties:
+            before: {$ref: '#/components/schemas/DeckSettings'}
+            after: {$ref: '#/components/schemas/DeckSettings'}
         before:
           type: object
           description: Stage 5, with `include_before`. State of the objects before the change.

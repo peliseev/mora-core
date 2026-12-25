@@ -585,3 +585,100 @@ async fn decks_notetypes_and_notes_are_read() {
         .await;
     assert_eq!((s, ids(&body["note_ids"])), (200, vec![nid]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lesson_reads_and_settings() {
+    let ctx = Ctx::new().await;
+    let (serbian, cid) = {
+        let mut col = ctx.col();
+        let cid = add_basic(&mut col, "Serbian", "<b>Kuća</b>", "house");
+        add_basic(&mut col, "Serbian", "hvala", "thank you");
+        add_basic(&mut col, "English", "cat", "кот");
+        col.mora_answer_card_at(&MoraAnswer {
+            card_id: cid,
+            rating: Rating::Again,
+            answered_at: TimestampMillis(TimestampMillis::now().0 + 1000),
+            milliseconds_taken: 3000,
+        })
+        .unwrap();
+        (col.get_deck_id("Serbian").unwrap().unwrap().0, cid.0)
+    };
+
+    let (s, page) = ctx
+        .get("/core/v1/cards?text=ku%C4%87a&state=learning")
+        .await;
+    assert_eq!(s, 200, "{page}");
+    assert_eq!(page["total"], 1);
+    let card = &page["items"][0];
+    assert_eq!(card["card_id"], cid);
+    assert_eq!(card["fields"]["Back"], "house");
+    assert_eq!(card["last_answers"][0]["rating"], "again");
+    assert!(page.get("next_cursor").is_none());
+    let (_, first) = ctx
+        .get(&format!("/core/v1/cards?deck_id={serbian}&limit=1"))
+        .await;
+    assert_eq!(first["total"], 2);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let (_, second) = ctx
+        .get(&format!(
+            "/core/v1/cards?deck_id={serbian}&limit=1&cursor={cursor}"
+        ))
+        .await;
+    assert_eq!(second["items"][0]["card_id"], cid);
+    assert!(second.get("next_cursor").is_none());
+
+    let (s, stats) = ctx.get(&format!("/core/v1/stats?deck_id={serbian}")).await;
+    assert_eq!(s, 200, "{stats}");
+    assert_eq!(stats["days"][0]["again"], 1);
+    assert_eq!(stats["reviews"]["total"], 0);
+    assert_eq!(stats["introduced"]["cards"][0]["card_id"], cid);
+
+    let path = format!("/core/v1/decks/{serbian}/settings");
+    let (s, settings) = ctx.get(&path).await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        settings,
+        serde_json::json!({"new_per_day": 20, "reviews_per_day": 200,
+            "fsrs_enabled": false, "desired_retention": null})
+    );
+    let (s, res) = ctx
+        .post(
+            "/core/v1/ops",
+            serde_json::json!({"ops": [{"op_id": op_id(1), "type": "deck.update_settings",
+                "at": anki::mora::mora_time(TimestampSecs::now().0), "deck_id": serbian,
+                "new_per_day": 5, "desired_retention": 0.85}]}),
+        )
+        .await;
+    assert_eq!(s, 200, "{res}");
+    let res = &res["results"][0];
+    assert_eq!(res["reason"], "fsrs_off");
+    assert_eq!(res["deck_settings"]["before"], settings);
+    let (_, settings) = ctx.get(&path).await;
+    assert_eq!(settings["new_per_day"], 5);
+    assert_eq!(res["deck_settings"]["after"], settings);
+
+    for bad in [
+        "/core/v1/cards?state=due",
+        "/core/v1/cards?limit=0",
+        "/core/v1/cards?limit=201",
+        "/core/v1/cards?cursor=x",
+        "/core/v1/cards?deck_id=0",
+        "/core/v1/stats",
+        "/core/v1/stats?deck_id=1&days=366",
+    ] {
+        let (s, body) = ctx.get(bad).await;
+        assert_eq!(
+            (s, body["code"].as_str()),
+            (400, Some("invalid_request")),
+            "{bad}"
+        );
+    }
+    for missing in [
+        "/core/v1/cards?deck_id=42",
+        "/core/v1/stats?deck_id=42",
+        "/core/v1/decks/42/settings",
+    ] {
+        let (s, body) = ctx.get(missing).await;
+        assert_eq!((s, body["code"].as_str()), (404, Some("not_found")));
+    }
+}

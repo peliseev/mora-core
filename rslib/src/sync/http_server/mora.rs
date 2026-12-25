@@ -629,6 +629,124 @@ mod test {
         assert_eq!(added.len(), 1);
     }
 
+    // A settings change made by an agent: a normal sync brings it to the
+    // client, answers the client gave before it and has not sent stay, and
+    // the client can go on changing settings.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_reach_client_by_normal_sync() {
+        use serde_json::json;
+
+        use crate::mora::mora_time;
+
+        let ctx = Ctx::new().await;
+        let old = TimestampSecs(TimestampSecs::now().0 - 7 * 86400);
+        let (serbian, english, cards) = {
+            let mut col = ctx.client_col();
+            col.set_config_bool(BoolKey::Fsrs, true, false).unwrap();
+            let nt = col.get_notetype_by_name("Basic").unwrap().unwrap();
+            let mut cards = vec![];
+            for (deck, front) in [("Serbian", "a"), ("Serbian", "b"), ("English", "c")] {
+                let did = col.get_or_create_normal_deck(deck).unwrap().id;
+                let mut note = nt.new_note();
+                note.set_field(0, front).unwrap();
+                col.add_note(&mut note, did).unwrap();
+                let mut card = col.storage.all_cards_of_note(note.id).unwrap().remove(0);
+                card.mtime = old;
+                col.storage.update_card(&card).unwrap();
+                col.mora_answer_card_at(&MoraAnswer {
+                    card_id: card.id,
+                    rating: Rating::Good,
+                    answered_at: TimestampMillis(old.0 * 1000 + cards.len() as i64),
+                    milliseconds_taken: 1000,
+                })
+                .unwrap();
+                cards.push(card.id);
+            }
+            let serbian = col.get_deck_id("Serbian").unwrap().unwrap();
+            let english = col.get_deck_id("English").unwrap().unwrap();
+            for mut deck in col.storage.get_all_decks().unwrap() {
+                deck.mtime_secs = old;
+                col.storage.update_deck(&deck).unwrap();
+            }
+            col.full_upload(ctx.auth.clone(), Client::new())
+                .await
+                .unwrap();
+            (serbian, english, cards)
+        };
+
+        // An answer on the desktop an hour ago, not synced yet.
+        let hour_ago = TimestampSecs(TimestampSecs::now().0 - 3600);
+        let mut col = ctx.client_col();
+        col.mora_answer_card_at(&MoraAnswer {
+            card_id: cards[0],
+            rating: Rating::Easy,
+            answered_at: TimestampMillis(hour_ago.0 * 1000),
+            milliseconds_taken: 1000,
+        })
+        .unwrap();
+        let answered = col.storage.get_card(cards[0]).unwrap().unwrap();
+        let english_before = {
+            let deck = col.storage.get_deck(english).unwrap().unwrap();
+            let preset = col.storage.get_deck_config(deck.config_id().unwrap());
+            (deck, preset.unwrap())
+        };
+
+        let (scm_before, scm_after, result) = ctx
+            .server_col(move |col| {
+                let scm = col.storage.get_collection_timestamps()?.schema_change;
+                let result = col
+                    .mora_apply_ops(&[json!({
+                        "op_id": "0193e6a0-7c2a-7b11-9a1e-000000000001",
+                        "type": "deck.update_settings",
+                        "at": mora_time(TimestampSecs::now().0),
+                        "deck_id": serbian.0,
+                        "new_per_day": 5,
+                        "reviews_per_day": 60,
+                        "desired_retention": 0.85,
+                    })])?
+                    .remove(0);
+                let after = col.storage.get_collection_timestamps()?.schema_change;
+                Ok((scm, after, result))
+            })
+            .await;
+        assert_eq!((result.status.as_str(), result.reason), ("applied", None));
+        assert_eq!(scm_before, scm_after, "schema untouched");
+
+        let sync = async |col: &mut Collection| {
+            let out = NormalSyncer::new(col, ctx.client.clone())
+                .sync()
+                .await
+                .unwrap();
+            assert!(matches!(out.required, SyncActionRequired::NoChanges));
+        };
+        sync(&mut col).await;
+        let after = result.deck_settings.unwrap().after;
+        assert_eq!(col.mora_deck_settings(serbian).unwrap(), Some(after));
+        let deck = col.storage.get_deck(english).unwrap().unwrap();
+        assert_eq!(deck.config_id(), english_before.0.config_id());
+        let preset = col.storage.get_deck_config(deck.config_id().unwrap());
+        assert_eq!(preset.unwrap(), english_before.1, "the other deck's preset");
+        let kept = col.storage.get_card(cards[0]).unwrap().unwrap();
+        assert_eq!(kept.mtime, answered.mtime);
+        assert_eq!(kept.interval, answered.interval, "the answer stays");
+        let other = col.storage.get_card(cards[1]).unwrap().unwrap();
+        let retention = |c: &Card| serde_json::to_value(c.desired_retention).unwrap();
+        assert_eq!(retention(&other), json!(0.85_f32));
+
+        // The desktop changes the new preset; the server takes it.
+        let id = col.storage.get_deck(serbian).unwrap().unwrap().config_id();
+        let mut preset = col.storage.get_deck_config(id.unwrap()).unwrap().unwrap();
+        preset.inner.new_per_day = 11;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        col.transact_no_undo(|col| col.add_or_update_deck_config(&mut preset))
+            .unwrap();
+        sync(&mut col).await;
+        let on_server = ctx
+            .server_col(move |col| col.mora_deck_settings(serbian))
+            .await;
+        assert_eq!(on_server.unwrap().new_per_day, 11);
+    }
+
     // Experiment: an operation that meets a sync session waits for its end
     // and does not abort it.
     #[tokio::test(flavor = "multi_thread")]

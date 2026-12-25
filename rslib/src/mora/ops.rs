@@ -30,6 +30,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::settings::MoraNewSettings;
+use super::settings::MoraSettingsChange;
 use crate::card::CardQueue;
 use crate::decks::NativeDeckName;
 use crate::error::DbError;
@@ -48,7 +50,14 @@ const CORE_DB: &str = "mora_core";
 /// core's time: a wrong device clock must not win every later change.
 const MAX_CLOCK_AHEAD_MS: i64 = 60_000;
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+/// Anki's own limit of new cards and reviews per day.
+const MAX_PER_DAY: u32 = 9999;
+
+/// Outside of it a deck is either not learned or a burden; Anki's own screen
+/// allows more.
+const DESIRED_RETENTION: std::ops::RangeInclusive<f64> = 0.8..=0.95;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct MoraOpResult {
     pub op_id: String,
     pub status: String,
@@ -60,6 +69,8 @@ pub struct MoraOpResult {
     pub card_ids: Option<Vec<i64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deck_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck_settings: Option<MoraSettingsChange>,
 }
 
 /// What an op did, before the op id is attached.
@@ -70,6 +81,7 @@ struct Outcome {
     note_id: Option<i64>,
     card_ids: Option<Vec<i64>>,
     deck_id: Option<i64>,
+    deck_settings: Option<MoraSettingsChange>,
 }
 
 impl Outcome {
@@ -104,6 +116,7 @@ impl Outcome {
             note_id: self.note_id,
             card_ids: self.card_ids,
             deck_id: self.deck_id,
+            deck_settings: self.deck_settings,
         }
     }
 }
@@ -125,6 +138,9 @@ struct RawOp {
     tags: Option<Vec<String>>,
     note_id: Option<i64>,
     name: Option<String>,
+    new_per_day: Option<u32>,
+    reviews_per_day: Option<u32>,
+    desired_retention: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -309,6 +325,7 @@ impl Collection {
                 }
                 Ok(Outcome::applied())
             }
+            "deck.update_settings" => self.mora_deck_update_settings(op, at_secs),
             _ => reject("invalid"),
         }
     }
@@ -430,6 +447,39 @@ impl Collection {
         self.update_deck_inner(&mut deck, original, usn)?;
         self.mora_stamp_changed_decks(before, at)?;
         Ok(Outcome::applied())
+    }
+
+    fn mora_deck_update_settings(&mut self, op: &RawOp, at: TimestampSecs) -> OpResult {
+        let deck = self.mora_op_deck(op)?;
+        let nothing = op.new_per_day.is_none()
+            && op.reviews_per_day.is_none()
+            && op.desired_retention.is_none();
+        let too_many = |v: Option<u32>| v.is_some_and(|v| v > MAX_PER_DAY);
+        let bad_retention = op
+            .desired_retention
+            .is_some_and(|r| !DESIRED_RETENTION.contains(&r));
+        if deck.is_filtered()
+            || nothing
+            || too_many(op.new_per_day)
+            || too_many(op.reviews_per_day)
+            || bad_retention
+        {
+            return reject("invalid");
+        }
+        let fsrs = self.get_config_bool(BoolKey::Fsrs);
+        let new = MoraNewSettings {
+            new_per_day: op.new_per_day,
+            reviews_per_day: op.reviews_per_day,
+            desired_retention: op.desired_retention.filter(|_| fsrs).map(|r| r as f32),
+        };
+        let Some(change) = self.mora_change_settings(deck, &new, at)? else {
+            return Ok(Outcome::superseded());
+        };
+        Ok(Outcome {
+            reason: (op.desired_retention.is_some() && !fsrs).then_some("fsrs_off"),
+            deck_settings: Some(change),
+            ..Outcome::applied()
+        })
     }
 
     /// Stamps with `at` the decks that differ from `before` (all decks
@@ -639,6 +689,7 @@ fn undo_op(kind: &str) -> Option<Op> {
         "deck.create" => Op::AddDeck,
         "deck.rename" => Op::RenameDeck,
         "deck.delete" => Op::RemoveDeck,
+        "deck.update_settings" => Op::UpdateDeckConfig,
         _ => return None,
     })
 }
@@ -1275,5 +1326,196 @@ mod test {
         assert_eq!(again.op_id, upper, "as sent");
         let res = ctx.one(flag(&op_id(11), "0001-01-01T00:00:00Z"));
         assert_eq!(status(&res), ("rejected", Some("invalid")));
+    }
+
+    fn settings_op(n: u32, did: DeckId, settings: Value) -> Value {
+        let mut op = json!({"op_id": op_id(n), "type": "deck.update_settings",
+            "at": at(TimestampSecs::now().0), "deck_id": did.0});
+        for (name, value) in settings.as_object().unwrap() {
+            op[name] = value.clone();
+        }
+        op
+    }
+
+    fn deck(ctx: &Ctx, name: &str) -> Deck {
+        let did = ctx.col.get_deck_id(name).unwrap().unwrap();
+        ctx.col.storage.get_deck(did).unwrap().unwrap()
+    }
+
+    fn settings(ctx: &mut Ctx, name: &str) -> (u32, u32, Option<f32>) {
+        let did = deck(ctx, name).id;
+        let s = ctx.col.mora_deck_settings(did).unwrap().unwrap();
+        (s.new_per_day, s.reviews_per_day, s.desired_retention)
+    }
+
+    #[test]
+    fn settings_change_leaves_other_decks_alone() {
+        let mut ctx = Ctx::new();
+        for name in ["Serbian", "Serbian::Verbs", "English", "Serbian 2"] {
+            ctx.note(name, name);
+        }
+        let others = |ctx: &Ctx| {
+            (
+                deck(ctx, "English"),
+                deck(ctx, "Serbian 2"),
+                ctx.col.storage.get_deck_config(DeckConfigId(1)).unwrap(),
+            )
+        };
+        let before = others(&ctx);
+        let serbian = deck(&ctx, "Serbian").id;
+        let op = settings_op(1, serbian, json!({"new_per_day": 5}));
+        let res = ctx.one(op.clone());
+        assert_eq!(status(&res), ("applied", None));
+        let change = res.deck_settings.clone().unwrap();
+        assert_eq!(
+            (change.before.new_per_day, change.after.new_per_day),
+            (20, 5)
+        );
+        assert_eq!(change.after.reviews_per_day, 200);
+        assert_eq!(others(&ctx), before);
+        assert_eq!(settings(&mut ctx, "English"), (20, 200, None));
+        assert_eq!(settings(&mut ctx, "Serbian"), (5, 200, None));
+        assert_eq!(settings(&mut ctx, "Serbian::Verbs"), (5, 200, None));
+        let copy = deck(&ctx, "Serbian").config_id().unwrap();
+        assert_eq!(deck(&ctx, "Serbian::Verbs").config_id(), Some(copy));
+        let copy = ctx.col.storage.get_deck_config(copy).unwrap().unwrap();
+        assert_eq!(copy.name, "Serbian");
+
+        // The preset is the deck's own now: no second copy.
+        ctx.one(settings_op(2, serbian, json!({"reviews_per_day": 0})));
+        assert_eq!(settings(&mut ctx, "Serbian"), (5, 0, None));
+        assert_eq!(ctx.col.storage.all_deck_config().unwrap().len(), 2);
+        assert_eq!(others(&ctx), before);
+        assert_eq!(ctx.one(op), res, "a repeat");
+
+        // A subdeck alone: its parent keeps the preset.
+        let verbs = deck(&ctx, "Serbian::Verbs").id;
+        ctx.one(settings_op(3, verbs, json!({"new_per_day": 1})));
+        assert_eq!(settings(&mut ctx, "Serbian::Verbs"), (1, 0, None));
+        assert_eq!(settings(&mut ctx, "Serbian"), (5, 0, None));
+    }
+
+    #[test]
+    fn settings_of_a_deck_of_its_own_stay_its_own() {
+        let mut ctx = Ctx::new();
+        for name in ["Serbian", "Serbian::Verbs", "English"] {
+            ctx.note(name, name);
+        }
+        // Set for this deck alone on the desktop.
+        let mut serbian = deck(&ctx, "Serbian");
+        serbian.normal_mut().unwrap().new_limit = Some(7);
+        ctx.col.storage.update_deck(&serbian).unwrap();
+        // A subdeck with its own preset, taken by someone's "Serbian".
+        let mut preset = DeckConfig {
+            name: "Serbian".into(),
+            ..Default::default()
+        };
+        preset.inner.reviews_per_day = 33;
+        ctx.col.add_or_update_deck_config(&mut preset).unwrap();
+        let mut verbs = deck(&ctx, "Serbian::Verbs");
+        verbs.normal_mut().unwrap().config_id = preset.id.0;
+        ctx.col.storage.update_deck(&verbs).unwrap();
+        assert_eq!(settings(&mut ctx, "Serbian"), (7, 200, None));
+
+        ctx.one(settings_op(1, serbian.id, json!({"new_per_day": 8})));
+        assert_eq!(settings(&mut ctx, "Serbian"), (8, 200, None));
+        assert_eq!(
+            deck(&ctx, "Serbian").config_id(),
+            Some(DeckConfigId(1)),
+            "no copy is needed"
+        );
+        ctx.one(settings_op(2, serbian.id, json!({"reviews_per_day": 50})));
+        assert_eq!(settings(&mut ctx, "Serbian"), (8, 50, None));
+        assert_eq!(settings(&mut ctx, "Serbian::Verbs"), (20, 33, None));
+        assert_eq!(settings(&mut ctx, "English"), (20, 200, None));
+        let copy = deck(&ctx, "Serbian").config_id().unwrap();
+        let copy = ctx.col.storage.get_deck_config(copy).unwrap().unwrap();
+        assert_eq!(copy.name, "Serbian 2");
+    }
+
+    #[test]
+    fn retention_needs_fsrs() {
+        let mut ctx = Ctx::new();
+        ctx.note("Serbian", "a");
+        ctx.note("English", "b");
+        let did = deck(&ctx, "Serbian").id;
+        let res = ctx.one(settings_op(1, did, json!({"desired_retention": 0.85})));
+        assert_eq!(status(&res), ("applied", Some("fsrs_off")));
+        let change = res.deck_settings.unwrap();
+        assert_eq!(change.before, change.after);
+        assert!(!change.after.fsrs_enabled);
+        let presets = ctx.col.storage.all_deck_config().unwrap();
+        assert_eq!(presets.len(), 1, "nothing changed, no copy");
+        assert_eq!(presets[0].inner.desired_retention, 0.9);
+
+        let both = json!({"desired_retention": 0.85, "new_per_day": 3});
+        let res = ctx.one(settings_op(2, did, both));
+        assert_eq!(status(&res), ("applied", Some("fsrs_off")));
+        assert_eq!(settings(&mut ctx, "Serbian"), (3, 200, None));
+        assert!(!ctx.col.get_config_bool(BoolKey::Fsrs), "still off");
+    }
+
+    #[test]
+    fn new_retention_does_not_beat_answers_still_on_their_way() {
+        let mut ctx = Ctx::new();
+        ctx.col.set_config_bool(BoolKey::Fsrs, true, false).unwrap();
+        let (_, serbian) = ctx.note("Serbian", "a");
+        let (_, english) = ctx.note("English", "b");
+        let answer = |n: u32, cid: CardId, hours: i64| {
+            json!({"op_id": op_id(n), "type": "card.answer", "at": at(ago(hours)),
+                "card_id": cid.0, "rating": "good", "taken_ms": 1000})
+        };
+        ctx.apply(vec![answer(1, serbian, 5), answer(2, english, 5)]);
+        let english_before = ctx.card(english);
+        let before = ctx.card(serbian);
+
+        let did = deck(&ctx, "Serbian").id;
+        let res = ctx.one(settings_op(3, did, json!({"desired_retention": 0.85})));
+        assert_eq!(status(&res), ("applied", None));
+        assert_eq!(settings(&mut ctx, "Serbian"), (20, 200, Some(0.85)));
+        assert_eq!(settings(&mut ctx, "English"), (20, 200, Some(0.9)));
+        let after = ctx.card(serbian);
+        assert_eq!(after.desired_retention, Some(0.85));
+        assert_eq!((after.mtime, after.due), (before.mtime, before.due));
+        assert_eq!(ctx.card(english), english_before);
+
+        // Given offline before the change, sent after it.
+        let late = ctx.one(answer(4, serbian, 2));
+        assert_eq!(status(&late), ("applied", None));
+    }
+
+    #[test]
+    fn wrong_settings_are_rejected() {
+        let mut ctx = Ctx::new();
+        ctx.note("Serbian", "a");
+        let did = deck(&ctx, "Serbian").id;
+        let mut cram = Deck::new_filtered();
+        cram.name = NativeDeckName::from_human_name("Cram");
+        ctx.col.add_deck(&mut cram).unwrap();
+        for (n, (did, settings, reason)) in [
+            (did, json!({}), "invalid"),
+            (did, json!({"new_per_day": 10_000}), "invalid"),
+            (did, json!({"reviews_per_day": -1}), "invalid"),
+            (did, json!({"desired_retention": 0.79}), "invalid"),
+            (did, json!({"desired_retention": 0.96}), "invalid"),
+            (cram.id, json!({"new_per_day": 1}), "invalid"),
+            (DeckId(42), json!({"new_per_day": 1}), "not_found"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let res = ctx.one(settings_op(n as u32, did, settings.clone()));
+            assert_eq!(status(&res), ("rejected", Some(reason)), "{settings}");
+        }
+        assert!(ctx.col.mora_deck_settings(cram.id).unwrap().is_none());
+
+        // The preset was changed on the desktop after the op was made.
+        let mut op = settings_op(9, did, json!({"new_per_day": 1}));
+        op["at"] = at(ago(1)).into();
+        let mut preset = ctx.col.storage.all_deck_config().unwrap().remove(0);
+        preset.mtime_secs = TimestampSecs::now();
+        ctx.col.storage.update_deck_conf(&preset).unwrap();
+        assert_eq!(status(&ctx.one(op)), ("superseded", Some("changed_later")));
+        assert_eq!(settings(&mut ctx, "Serbian"), (20, 200, None));
     }
 }
