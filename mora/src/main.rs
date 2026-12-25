@@ -18,6 +18,7 @@ mod api;
 #[cfg(test)]
 mod bench;
 mod collection;
+mod history;
 mod ops;
 mod problem;
 mod reads;

@@ -28,11 +28,16 @@ Modified for Mora, starting 2026-12-20:
   as the collection's `localOffset`, card renders (`render.rs`) with sound and
   the type-in answer taken out of the HTML, and notes for the editor
   (`notes.rs`).
+- `rslib/src/mora/history.rs` (new): a search for cards with their last
+  answers and a summary of a deck over the last days, for a lesson with an
+  agent.
+- `rslib/src/mora/settings.rs` (new): study settings of one deck, changed
+  without touching the decks that share its preset.
 - `rslib/src/scheduler/queue/mod.rs`: the queue iterator is visible inside
   rslib, for the day pack.
 - `rslib/src/mora/ops.rs` (new): the op log, the single write path of the
   API. Each op (answer, bury, suspend, flag, add or edit a note, create,
-  rename or delete a deck) runs in its own transaction and stamps the
+  rename or delete a deck, change its settings) runs in its own transaction and stamps the
   object with the time of the action; an object changed after that time
   wins. Results are kept by op id in `core.db` next to the collection,
   attached to the collection's database and written in the same
@@ -105,6 +110,9 @@ conventions (errors, ids, time, the op log) are in its description. Built:
 | `POST`, `GET /core/v1/collection` | Create from a template, info |
 | `GET /core/v1/today` | Day pack, `?deck_id=` for one exact queue |
 | `POST /core/v1/cards/render` | HTML of up to 200 cards |
+| `GET /core/v1/cards` | Card search by text, state, tag and deck, with the last answers |
+| `GET /core/v1/stats` | How a deck was studied over the last days |
+| `GET /core/v1/decks/{id}/settings` | New cards and reviews per day, target retention |
 | `GET /core/v1/decks`, `GET /core/v1/notetypes`, `GET /core/v1/notes/{id}` | Decks with counts, note types, a note with its cards |
 | `POST /core/v1/notes/preview`, `POST /core/v1/notes/duplicates` | For the note editor |
 | `GET /core/v1/notetypes/{id}/css`, `GET /core/v1/media/{name}` | What a render refers to, with `ETag` |
@@ -154,6 +162,24 @@ Op log details beyond the contract:
 - `op_id`s are kept in `core.db` without a time limit. The file stays when
   Anki uploads a whole collection over this one: a repeat of an op applied
   before that still answers `applied`.
+
+Deck settings (`deck.update_settings`):
+
+- A setting the deck overrides in Anki ("this deck") is changed there, the
+  rest in its preset. A preset that decks outside this one use is copied
+  first, under the deck's name. Nothing to change, no copy.
+- `superseded` only if the preset was changed later: the `mtime` of the deck
+  itself moves with every answer.
+- Anki keeps the target retention on each card too. It is updated there
+  without a new `mtime`, unlike on the desktop: otherwise answers given
+  offline before the change would lose to it.
+- As with any change of a deck, an Anki client with later unsynced changes
+  of the same deck (answers count) wins, and the deck stays on its old
+  preset.
+
+Card search reads the text of every note, about 0.1 s for 20,000 notes:
+Anki's own search looks into the HTML and folds the case of Latin letters
+only.
 
 A preview has no renders when `note.add` would refuse the text, and is 422
 when it would refuse the note type, deck or a field name, or when the
