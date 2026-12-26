@@ -54,7 +54,7 @@ pub fn router(core: CoreState) -> Router {
             "/core/v1/collection",
             get(collection::get_collection)
                 .post(collection::create_collection)
-                .delete(crate::not_implemented),
+                .delete(collection::delete_collection),
         )
         .route("/core/v1/today", get(today::get_today))
         .route("/core/v1/decks", get(reads::list_decks))

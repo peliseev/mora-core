@@ -212,6 +212,58 @@ impl SimpleServer {
             .map(|dir| dir.join(uuid))
     }
 
+    /// Delete all the server keeps for a user of a server from mora_new():
+    /// collection, media, `media.db` and `core.db`. An Anki sync session in
+    /// progress is aborted, a running operation finishes first. Returns
+    /// whether there was anything to delete.
+    ///
+    /// The folder is first moved to `<base_folder>/deleted/`, in one step and
+    /// under the lock of the server: from then on the user has nothing.
+    /// Removing the files may take long and goes without the lock. If it
+    /// fails or the process stops, the next call finishes the job.
+    pub fn mora_delete_user(&self, uuid: &str) -> std::io::Result<bool> {
+        let users_dir = self
+            .mora_users
+            .as_ref()
+            .filter(|_| is_uuid(uuid))
+            .ok_or_else(|| std::io::Error::other("no such user on this server"))?;
+        let deleted_dir = users_dir.with_file_name("deleted");
+        {
+            let mut state = self.state.lock().unwrap();
+            // Closes the collection and the media database.
+            state.users.remove(uuid);
+            let folder = users_dir.join(uuid);
+            if folder.exists() {
+                std::fs::create_dir_all(&deleted_dir)?;
+                // Left over from an interrupted call: take the next name.
+                let target = (0..)
+                    .map(|n| deleted_dir.join(format!("{uuid}.{n}")))
+                    .find(|path| !path.exists())
+                    .unwrap();
+                std::fs::rename(&folder, target)?;
+            }
+        }
+        let entries = match std::fs::read_dir(&deleted_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let mut found = false;
+        for entry in entries {
+            let entry = entry?;
+            // A UUID has a fixed length: no other user's name starts with it.
+            if entry.file_name().to_string_lossy().starts_with(uuid) {
+                found = true;
+                match std::fs::remove_dir_all(entry.path()) {
+                    // A second call at the same time was faster.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    done => done?,
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// The Anki sync routes (`/sync`, `/msync`) of this server, for a caller
     /// that builds its own HTTP server around them.
     /// Serve it with connect info: the client address is logged.
@@ -1142,5 +1194,42 @@ mod test {
         assert!(server.state.lock().unwrap().users.is_empty());
 
         assert_eq!(server_fronts(&server, ALICE).await, ["kept"]);
+    }
+
+    // Deleting does not wait for an Anki sync session of the user, and the
+    // session cannot go on after it. A session of another user goes on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_a_user_ends_their_sync_session_only() {
+        let server_dir = tempdir().unwrap();
+        let server = SimpleServer::mora_new(server_dir.path());
+        let users_dir = server_dir.path().join("users");
+        {
+            let mut state = server.state.lock().unwrap();
+            for uuid in [ALICE, BOB] {
+                let user = user_by_uuid(&mut state, &users_dir, uuid).unwrap();
+                user.ensure_col_open().unwrap();
+                user.start_new_sync("session").unwrap();
+            }
+        }
+        assert!(server.mora_delete_user(ALICE).unwrap());
+        assert!(!users_dir.join(ALICE).exists());
+        assert!(!server.mora_delete_user(ALICE).unwrap(), "nothing is left");
+
+        let mut state = server.state.lock().unwrap();
+        assert!(!state.users.contains_key(ALICE));
+        let bob = state.users.get_mut(BOB).unwrap();
+        bob.with_sync_state("session", |col, _| col.storage.get_all_card_ids())
+            .unwrap();
+    }
+
+    #[test]
+    fn deleting_takes_nothing_but_a_uuid() {
+        let server_dir = tempdir().unwrap();
+        let server = SimpleServer::mora_new(server_dir.path());
+        std::fs::create_dir_all(server_dir.path().join("users").join(ALICE)).unwrap();
+        for name in ["", ".", "..", "../users", &ALICE[..35]] {
+            assert!(server.mora_delete_user(name).is_err());
+        }
+        assert!(server_dir.path().join("users").join(ALICE).exists());
     }
 }

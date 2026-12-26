@@ -1,7 +1,7 @@
 // Copyright: Mora contributors
 // License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
 
-//! `POST` and `GET /core/v1/collection`.
+//! `POST`, `GET` and `DELETE /core/v1/collection`.
 
 use std::fs;
 use std::path::Path;
@@ -63,6 +63,24 @@ pub async fn get_collection(
         .await?;
     let folder = core.user_folder(&caller)?;
     Ok(Json(info_json(&folder, &info)).into_response())
+}
+
+/// Everything the core keeps for the user. The account is gone, so a running
+/// Anki sync is not waited for.
+pub async fn delete_collection(
+    State(core): State<CoreState>,
+    caller: Caller,
+) -> Result<Response, Response> {
+    let server = core.server.clone();
+    let found = tokio::task::spawn_blocking(move || server.mora_delete_user(&caller.user))
+        .await
+        .map_err(|e| problem::internal(&format!("blocking task: {e}")))?
+        .map_err(|e| problem::internal(&format!("delete user: {e}")))?;
+    if found {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Err(problem::not_found("The user has no collection."))
+    }
 }
 
 fn info_json(folder: &Path, info: &MoraCollectionInfo) -> serde_json::Value {
