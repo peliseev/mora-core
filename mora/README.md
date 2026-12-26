@@ -63,7 +63,8 @@ Modified for Mora, starting 2026-12-20:
   collection file exists: a read never creates an empty collection. The
   day boundary is computed anew for each operation, as a sync may have
   changed the config it comes from. A panic in an operation closes that
-  user's collection and leaves the others working.
+  user's collection and leaves the others working. A user can be deleted
+  whole: their folder leaves `users/` in one step, then its files go.
 - Same files: a server whose users are named by the `X-Mora-User` header
   instead of `SYNC_USER*` accounts. The host key of a request is not
   checked (the gateway did that), `hostKey` login is refused, a user's
@@ -107,7 +108,7 @@ conventions (errors, ids, time, the op log) are in its description. Built:
 
 | Route | |
 |---|---|
-| `POST`, `GET /core/v1/collection` | Create from a template, info |
+| `POST`, `GET`, `DELETE /core/v1/collection` | Create from a template, info, delete all the user's data |
 | `GET /core/v1/today` | Day pack, `?deck_id=` for one exact queue |
 | `POST /core/v1/cards/render` | HTML of up to 200 cards |
 | `GET /core/v1/cards` | Card search by text, state, tag and deck, with the last answers |
@@ -120,6 +121,10 @@ conventions (errors, ids, time, the op log) are in its description. Built:
 
 - A user without `users/<uuid>/collection.anki2` gets 404 on every route
   but `POST /core/v1/collection`; a read never creates the file.
+- `DELETE /core/v1/collection` moves `users/<uuid>/` to `deleted/` and
+  removes it there. It aborts an Anki sync session instead of waiting. After
+  a crash halfway, the next call removes what is left. The core remembers
+  nothing about the user: a later request can create a new collection.
 - An operation that meets an Anki sync session waits for it up to 10 s,
   then 503 `collection_busy` with `Retry-After`.
 - `X-Mora-Utc-Offset` (minutes east of UTC) is stored as the collection's

@@ -88,6 +88,18 @@ impl Ctx {
     }
 }
 
+impl Ctx {
+    async fn delete_collection(&self, user: &str) -> (u16, Value) {
+        send(
+            self.client
+                .delete(format!("{}/core/v1/collection", self.base))
+                .header("x-mora-service", SECRET)
+                .header("x-mora-user", user),
+        )
+        .await
+    }
+}
+
 pub async fn send(req: reqwest::RequestBuilder) -> (u16, Value) {
     let resp = req.send().await.unwrap();
     let status = resp.status().as_u16();
@@ -129,8 +141,9 @@ async fn collection_is_created_once() {
     let (s, _) = ctx.get("/core/v1/today").await;
     assert_eq!(s, 404, "no collection appears on a read");
     assert!(!ctx.user_dir().exists(), "nor the user's folder");
-    let (s, body) = send(ctx.request(reqwest::Method::DELETE, "/core/v1/collection")).await;
-    assert_eq!((s, body["code"].as_str()), (503, Some("unavailable")));
+    let (s, body) = ctx.delete_collection(USER).await;
+    assert_eq!((s, body["code"].as_str()), (404, Some("not_found")));
+    assert!(!ctx.user_dir().exists());
 
     let (s, body) = ctx
         .post(
@@ -161,6 +174,93 @@ async fn collection_is_created_once() {
     assert_eq!((s, body["code"].as_str()), (409, Some("already_exists")));
     let (s, _) = ctx.get("/core/v1/collection").await;
     assert_eq!(s, 200);
+}
+
+/// Every file under `dir` with its content.
+fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else {
+            found.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    found
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_collection_takes_one_user_only() {
+    // Differs from USER in the last digit only.
+    const OTHER: &str = "0193e600-0000-7000-8000-000000000002";
+    let ctx = Ctx::new().await;
+    let users = ctx.data.path().join("users");
+    let deleted = ctx.data.path().join("deleted");
+    for user in [USER, OTHER] {
+        let dir = users.join(user);
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        std::fs::write(dir.join("media/cat.jpg"), user).unwrap();
+        let card = {
+            let mut col = open_col(&dir.join("collection.anki2"));
+            add_basic(&mut col, "Serbian", "dobar dan", "good day")
+        };
+        // The op leaves core.db and the collection open on the server.
+        let op = serde_json::json!({"ops": [{
+            "op_id": "0193e6a0-7c2a-7b11-9a1e-000000000001", "type": "card.flag",
+            "at": "2026-12-20T08:00:00.000Z", "card_id": card.0, "flag": 1,
+        }]});
+        let url = format!("{}/core/v1/ops", ctx.base);
+        let req = ctx.client.post(url).json(&op);
+        let (s, body) = send(
+            req.header("x-mora-service", SECRET)
+                .header("x-mora-user", user),
+        )
+        .await;
+        assert_eq!(s, 200, "{body}");
+        assert!(dir.join("core.db").exists());
+    }
+    let others_files = files(&users.join(OTHER));
+    // What a crash in the middle of an earlier call leaves, for both.
+    for user in [USER, OTHER] {
+        std::fs::create_dir_all(deleted.join(format!("{user}.0/media"))).unwrap();
+    }
+
+    // The header may come in capitals, the folder is in small letters.
+    let (s, body) = ctx.delete_collection(&USER.to_uppercase()).await;
+    assert_eq!(s, 204, "{body}");
+    assert!(!ctx.user_dir().exists());
+    let left: Vec<_> = std::fs::read_dir(&deleted)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(
+        left,
+        [format!("{OTHER}.0")],
+        "only this user's leftovers go"
+    );
+    assert_eq!(
+        files(&users.join(OTHER)),
+        others_files,
+        "not a byte changed"
+    );
+
+    // Reads do not bring the user back, and a repeat finds nothing.
+    let (s, _) = ctx.get("/core/v1/today").await;
+    assert_eq!(s, 404);
+    assert!(!ctx.user_dir().exists());
+    let (s, _) = ctx.delete_collection(USER).await;
+    assert_eq!(s, 404);
+
+    // Files of an interrupted call alone are something to delete.
+    std::fs::create_dir_all(deleted.join(format!("{USER}.0/media"))).unwrap();
+    let (s, _) = ctx.delete_collection(USER).await;
+    assert_eq!(s, 204);
+    assert!(!deleted.join(format!("{USER}.0")).exists());
+
+    let empty = serde_json::json!({"template": "empty"});
+    let (s, body) = ctx.post("/core/v1/collection", empty).await;
+    assert_eq!((s, body["note_count"].as_i64()), (201, Some(0)));
 }
 
 #[tokio::test(flavor = "multi_thread")]

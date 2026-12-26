@@ -109,10 +109,14 @@ paths:
               schema: {$ref: '#/components/schemas/CollectionInfo'}
         '404': {$ref: '#/components/responses/NotFound'}
     delete:
-      tags: [Collection, Sketch]
+      tags: [Collection]
       operationId: deleteCollection
-      summary: Delete the collection, media and snapshots
-      x-mora-status: sketch
+      summary: Delete everything the core keeps for the user
+      description: |
+        The collection, media and the results of ops. There is no way back.
+        An Anki sync session in progress is aborted, other users are not
+        affected. Safe to repeat: a call after a failed one (5xx) finishes
+        the job, a call with nothing left to delete answers 404.
       responses:
         '204':
           description: Deleted.
