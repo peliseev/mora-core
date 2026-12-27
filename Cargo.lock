@@ -2498,6 +2498,7 @@ dependencies = [
  "axum",
  "chrono",
  "flate2",
+ "futures",
  "mime_guess",
  "reqwest",
  "serde",

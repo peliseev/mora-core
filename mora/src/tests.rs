@@ -36,9 +36,7 @@ impl Ctx {
     pub async fn new() -> Ctx {
         let data = tempfile::tempdir().unwrap();
         let server = Arc::new(SimpleServer::mora_new(data.path()));
-        let core = Arc::new(Core {
-            server: server.clone(),
-        });
+        let core = Arc::new(Core::new(server.clone()));
         let app: Router = crate::app(
             Arc::new(SECRET.into()),
             Some(SimpleServer::mora_user_router(server.clone())),

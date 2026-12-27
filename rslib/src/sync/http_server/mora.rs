@@ -28,6 +28,8 @@ use axum::response::Response;
 
 use super::*;
 use crate::collection::Collection;
+use crate::import_export::package::mora::MoraImport;
+use crate::import_export::package::mora::MoraPackage;
 
 /// A sync session with no request for this long is taken as dead: the
 /// client lost the network or gave up. Upstream keeps such a session until
@@ -83,6 +85,7 @@ impl SimpleServer {
         SimpleServer {
             state: Mutex::new(SimpleServerInner {
                 users: Default::default(),
+                mora_lent: Default::default(),
             }),
             mora_users: Some(base_folder.join("users")),
         }
@@ -139,6 +142,59 @@ impl SimpleServer {
         }
     }
 
+    /// Merge a package into the user's collection. Waits for a sync session
+    /// as mora_with_col_blocking() does.
+    ///
+    /// An import may take long, so it does not hold the lock of the whole
+    /// server: the user is taken out of it for that time. Their other
+    /// operations wait, and Anki is told of a conflict and tries later.
+    pub fn mora_import_blocking(
+        &self,
+        hkey: &str,
+        timeout: Duration,
+        package: MoraPackage,
+    ) -> Result<MoraImport, MoraColError> {
+        let deadline = Instant::now() + timeout;
+        let mut user = loop {
+            // The checks and the opening of any other operation.
+            let mut ready = Some(|_: &mut Collection| Ok(()));
+            {
+                let mut state = self.state.lock().unwrap();
+                if let Some(out) =
+                    self.mora_try_col_locked(&mut state, hkey, MoraOpen::Existing, &mut ready)
+                {
+                    out?;
+                    state.mora_lent.insert(hkey.to_string());
+                    break state.users.remove(hkey).unwrap();
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(MoraColError::Busy);
+            }
+            std::thread::sleep(MORA_POLL);
+        };
+        // No early return from here on: the user must come back.
+        let out = catch_unwind(AssertUnwindSafe(|| {
+            let media = &mut user.media;
+            user.col.as_mut().unwrap().mora_import_package(
+                package,
+                &media.media_folder,
+                &mut media.db,
+            )
+        }));
+        if out.is_err() {
+            user.col = None;
+        }
+        user.mora_last_used = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        state.mora_lent.remove(hkey);
+        state.users.insert(hkey.to_string(), user);
+        match out {
+            Ok(out) => out.map_err(MoraColError::Op),
+            Err(_) => Err(MoraColError::Open("the import panicked".into())),
+        }
+    }
+
     /// One attempt: None while a sync session is active.
     fn mora_try_col<F, T>(
         &self,
@@ -150,6 +206,22 @@ impl SimpleServer {
         F: FnOnce(&mut Collection) -> crate::error::Result<T>,
     {
         let mut state = self.state.lock().unwrap();
+        self.mora_try_col_locked(&mut state, hkey, open, op)
+    }
+
+    fn mora_try_col_locked<F, T>(
+        &self,
+        state: &mut SimpleServerInner,
+        hkey: &str,
+        open: MoraOpen,
+        op: &mut Option<F>,
+    ) -> Option<Result<T, MoraColError>>
+    where
+        F: FnOnce(&mut Collection) -> crate::error::Result<T>,
+    {
+        if state.mora_lent.contains(hkey) {
+            return None;
+        }
         if let (Some(users_dir), MoraOpen::Existing) = (&self.mora_users, open) {
             // No folder and no slot for a user who has nothing yet.
             if is_uuid(hkey)
@@ -160,7 +232,7 @@ impl SimpleServer {
             }
         }
         let user = match &self.mora_users {
-            Some(users_dir) => match user_by_uuid(&mut state, users_dir, hkey) {
+            Some(users_dir) => match user_by_uuid(state, users_dir, hkey) {
                 Ok(user) => user,
                 Err(e) => return Some(Err(MoraColError::Open(format!("{e:?}")))),
             },
@@ -229,7 +301,14 @@ impl SimpleServer {
             .ok_or_else(|| std::io::Error::other("no such user on this server"))?;
         let deleted_dir = users_dir.with_file_name("deleted");
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = loop {
+                let state = self.state.lock().unwrap();
+                if !state.mora_lent.contains(uuid) {
+                    break state;
+                }
+                drop(state);
+                std::thread::sleep(MORA_POLL);
+            };
             // Closes the collection and the media database.
             state.users.remove(uuid);
             let folder = users_dir.join(uuid);
@@ -363,6 +442,10 @@ fn user_by_uuid<'a>(
 ) -> HttpResult<&'a mut User> {
     if !is_uuid(uuid) {
         None.or_forbidden("user is not a UUID")?;
+    }
+    if state.mora_lent.contains(uuid) {
+        // Anki shows it as "try again later".
+        None.or_conflict("an import is running")?;
     }
     match state.users.entry(uuid.to_string()) {
         Entry::Occupied(e) => Ok(e.into_mut()),
@@ -679,6 +762,126 @@ mod test {
         assert!(col.storage.get_deck_id("From the app").unwrap().is_some());
         let added = col.search_notes_unordered("front:\"added by op\"").unwrap();
         assert_eq!(added.len(), 1);
+    }
+
+    // An imported deck, with a new note type and a picture, reaches the
+    // client by a normal sync: Anki does not ask to choose a side.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_import_reaches_client_by_normal_sync() {
+        use crate::import_export::package::mora::MoraPackageLimits;
+        use crate::import_export::package::ExportAnkiPackageOptions;
+        use crate::search::SearchNode;
+
+        let ctx = Ctx::new().await;
+        ctx.uploaded(1).await;
+
+        let source = tempdir().unwrap();
+        let mut col = CollectionBuilder::new(source.path().join("collection.anki2"))
+            .with_desktop_media_paths()
+            .build()
+            .unwrap();
+        std::fs::write(source.path().join("collection.media/pas.png"), "a dog").unwrap();
+        // Same id as the client's Basic, other fields: it has to stay apart.
+        let mut nt = (*col.get_notetype_by_name("Basic").unwrap().unwrap()).clone();
+        nt.add_field("Example");
+        col.update_notetype(&mut nt, false).unwrap();
+        let mut note = nt.new_note();
+        note.set_field(0, "pas <img src=pas.png>").unwrap();
+        note.set_field(2, "Pas laje").unwrap();
+        let deck = col.get_or_create_normal_deck("Srpski").unwrap().id;
+        col.add_note(&mut note, deck).unwrap();
+        let path = source.path().join("deck.apkg");
+        let options = ExportAnkiPackageOptions {
+            with_scheduling: true,
+            with_deck_configs: true,
+            with_media: true,
+            legacy: false,
+        };
+        col.export_apkg(&path, options, SearchNode::WholeCollection, None)
+            .unwrap();
+
+        let scm = |col: &mut Collection| Ok(col.storage.get_collection_timestamps()?.schema_change);
+        let scm_before = ctx.server_col(scm).await;
+        let limits = MoraPackageLimits {
+            collection_bytes: 100_000_000,
+            total_bytes: 100_000_000,
+        };
+        let (server, hkey) = (ctx.server.clone(), ctx.hkey.clone());
+        let done = tokio::task::spawn_blocking(move || {
+            let package = MoraPackage::open(&path, limits).unwrap();
+            server.mora_import_blocking(&hkey, Duration::from_secs(10), package)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!((done.cards_added, done.notes_added), (1, 1));
+        assert_eq!(scm_before, ctx.server_col(scm).await, "schema untouched");
+
+        let mut col = ctx.client_col();
+        let out = NormalSyncer::new(&mut col, ctx.client.clone())
+            .sync()
+            .await
+            .unwrap();
+        assert!(
+            !matches!(out.required, SyncActionRequired::FullSyncRequired { .. }),
+            "{out:?}"
+        );
+        let found = col.search_notes_unordered("Example:\"Pas laje\"").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(col.storage.total_notes().unwrap(), 2);
+        col.media()
+            .unwrap()
+            .sync_media(
+                col.new_progress_handler(),
+                ctx.auth.clone(),
+                Client::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let picture = ctx.client_dir.path().join("collection.media/pas.png");
+        assert_eq!(std::fs::read_to_string(picture).unwrap(), "a dog");
+    }
+
+    // While an import has the user, the server goes on without them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lent_user_waits_and_others_do_not() {
+        const LENT: &str = "0193e600-0000-7000-8000-000000000001";
+        const OTHER: &str = "0193e600-0000-7000-8000-000000000002";
+        let dir = tempdir().unwrap();
+        let server = Arc::new(SimpleServer::mora_new(dir.path()));
+        let ask = |user: &'static str, timeout| {
+            let server = server.clone();
+            tokio::task::spawn_blocking(move || {
+                server.mora_with_col_blocking(user, timeout, MoraOpen::Any, |_| Ok(()))
+            })
+        };
+        let short = Duration::from_millis(50);
+        server.state.lock().unwrap().mora_lent.insert(LENT.into());
+        assert!(matches!(
+            ask(LENT, short).await.unwrap(),
+            Err(MoraColError::Busy)
+        ));
+        ask(OTHER, short).await.unwrap().unwrap();
+        let err = MORA_USER
+            .scope(LENT.into(), async {
+                let mut state = server.state.lock().unwrap();
+                request_user(&mut state, &dir.path().join("users"))
+                    .map(|_| ())
+                    .unwrap_err()
+            })
+            .await;
+        assert_eq!(err.code, StatusCode::CONFLICT);
+
+        // Deleting the account waits for the import, so nothing of it stays.
+        let deleting = {
+            let server = server.clone();
+            tokio::task::spawn_blocking(move || server.mora_delete_user(LENT))
+        };
+        tokio::time::sleep(short).await;
+        assert!(!deleting.is_finished());
+        server.state.lock().unwrap().mora_lent.remove(LENT);
+        deleting.await.unwrap().unwrap();
     }
 
     // A settings change made by an agent: a normal sync brings it to the
