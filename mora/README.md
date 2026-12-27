@@ -70,6 +70,16 @@ Modified for Mora, starting 2026-12-20:
   checked (the gateway did that), `hostKey` login is refused, a user's
   folder `users/<uuid>/` appears on their first request. Collections idle
   for 5 minutes are closed.
+- `rslib/src/import_export/package/apkg/import/mora.rs` (new): adding an
+  Anki package to a server collection: limits on what it unpacks to, media
+  registered in the server's media database, a clash of media names never
+  overwrites a file. In `import/mod.rs`, `import/media.rs`, `apkg/mod.rs` and
+  `package/mod.rs` only the visibility changes.
+- `rslib/src/sync/media/database/server/entry/mora.rs` (new), `entry/mod.rs`:
+  registering files that did not come by media sync.
+- `rslib/src/sync/http_server/mora.rs`, `http_server/mod.rs`: a user is lent
+  to an import, so that a long one does not hold the lock of all users. Anki
+  gets 409 meanwhile, the API waits.
 - `rslib/src/sync/http_server/user.rs`: the time of a user's last sync
   request, so that a dead sync session is aborted after 2 minutes, and of
   the last use of the collection.
@@ -117,6 +127,7 @@ conventions (errors, ids, time, the op log) are in its description. Built:
 | `GET /core/v1/decks`, `GET /core/v1/notetypes`, `GET /core/v1/notes/{id}` | Decks with counts, note types, a note with its cards |
 | `POST /core/v1/notes/preview`, `POST /core/v1/notes/duplicates` | For the note editor |
 | `GET /core/v1/notetypes/{id}/css`, `GET /core/v1/media/{name}` | What a render refers to, with `ETag` |
+| `POST /core/v1/imports` | Add an `.apkg` or `.colpkg` |
 | `POST /core/v1/ops` | Op log: a result per op |
 
 - A user without `users/<uuid>/collection.anki2` gets 404 on every route
@@ -181,6 +192,16 @@ Deck settings (`deck.update_settings`):
 - As with any change of a deck, an Anki client with later unsynced changes
   of the same deck (answers count) wins, and the deck stays on its old
   preset.
+
+Import details beyond the contract:
+
+- One package at a time for the whole server; the next one waits. The package
+  is unpacked in the system's temporary folder, up to 1 GiB.
+- Note types are never merged: one with the same id and other fields comes
+  under a new id. The collection's schema does not change, so an Anki client
+  gets the deck by a normal sync.
+- Undo does not reach back over an import.
+- Files over 100 MB and empty ones stay out of media sync, as in Anki.
 
 Card search reads the text of every note, about 0.1 s for 20,000 notes:
 Anki's own search looks into the HTML and folds the case of Latin letters

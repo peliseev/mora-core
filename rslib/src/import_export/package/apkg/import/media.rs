@@ -1,4 +1,5 @@
 // Copyright: Anki Software, LLC and contributors
+// Modified for Mora (mora-core), 2026-12-27.
 // License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
 
 use std::collections::HashMap;
@@ -30,7 +31,7 @@ pub(super) struct MediaUseMap {
     /// Static files (latex, underscored). Usage is not tracked, and if the name
     /// already exists in the target, it is skipped regardless of content
     /// equality.
-    unchecked: Vec<SafeMediaEntry>,
+    pub(super) unchecked: Vec<SafeMediaEntry>,
 }
 
 impl Context<'_> {
@@ -123,7 +124,7 @@ impl MediaUseMap {
 }
 
 impl SafeMediaEntry {
-    fn ensure_sha1_set(&mut self, archive: &mut ZipArchive<File>) -> Result<()> {
+    pub(super) fn ensure_sha1_set(&mut self, archive: &mut ZipArchive<File>) -> Result<()> {
         if self.sha1.is_none() {
             let mut reader = self.fetch_file(archive)?;
             self.sha1 = Some(sha1_of_reader(&mut reader).context(FileIoSnafu {
@@ -135,12 +136,12 @@ impl SafeMediaEntry {
     }
 
     /// Requires sha1 to be set. Returns old file name.
-    fn uniquify_name(&mut self) -> String {
+    pub(super) fn uniquify_name(&mut self) -> String {
         let new_name = add_hash_suffix_to_file_stem(&self.name, &self.sha1.expect("sha1 not set"));
         mem::replace(&mut self.name, new_name)
     }
 
-    fn is_static(&self) -> bool {
+    pub(super) fn is_static(&self) -> bool {
         self.name.starts_with('_') || self.name.starts_with("latex-")
     }
 }

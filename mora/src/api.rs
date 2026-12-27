@@ -23,9 +23,11 @@ use axum::response::Response;
 use axum::routing::get;
 use axum::routing::post;
 use axum::Router;
+use tokio::sync::Semaphore;
 
 use crate::collection;
 use crate::history;
+use crate::imports;
 use crate::ops;
 use crate::problem;
 use crate::reads;
@@ -34,7 +36,7 @@ use crate::today;
 
 /// How long an operation waits for an Anki sync session before
 /// `collection_busy` (the contract says 10 s).
-const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The gateway passes on bodies up to 8 MiB.
 const MAX_BODY_BYTES: usize = 9 * 1024 * 1024;
@@ -44,6 +46,9 @@ const UTC_OFFSET_RANGE: std::ops::RangeInclusive<i32> = -720..=840;
 
 pub struct Core {
     pub server: Arc<SimpleServer>,
+    /// One import at a time on the server: each holds the whole package's
+    /// notes and cards in memory.
+    pub importing: Arc<Semaphore>,
 }
 
 pub type CoreState = Arc<Core>;
@@ -78,6 +83,7 @@ pub fn router(core: CoreState) -> Router {
             get(render::get_media).put(crate::not_implemented),
         )
         .route("/core/v1/ops", post(ops::apply_ops))
+        .route("/core/v1/imports", post(imports::import_package))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(core)
 }
@@ -168,6 +174,13 @@ pub fn etag_matches(headers: &HeaderMap, tag: &str) -> bool {
 }
 
 impl Core {
+    pub fn new(server: Arc<SimpleServer>) -> Core {
+        Core {
+            server,
+            importing: Arc::new(Semaphore::new(1)),
+        }
+    }
+
     /// Run `op` on the caller's collection on a blocking thread, once no
     /// Anki sync session is active. The device's UTC offset is stored
     /// first, so that the day boundary follows it.

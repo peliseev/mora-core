@@ -1,4 +1,5 @@
 // Copyright: Anki Software, LLC and contributors
+// Modified for Mora (mora-core), 2026-12-27.
 // License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
 
 use std::mem;
@@ -15,6 +16,7 @@ use crate::sync::media::database::server::ServerMediaDatabase;
 
 pub mod changes;
 mod download;
+pub mod mora;
 pub mod upload;
 
 impl ServerMediaDatabase {

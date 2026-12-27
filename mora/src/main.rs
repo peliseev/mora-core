@@ -19,6 +19,7 @@ mod api;
 mod bench;
 mod collection;
 mod history;
+mod imports;
 mod ops;
 mod problem;
 mod reads;
@@ -114,9 +115,7 @@ async fn run(config: Config) -> Result<(), String> {
         (server.clone(), SimpleServer::mora_sync_router(server), None)
     } else {
         let server = Arc::new(SimpleServer::mora_new(&config.data));
-        let core = Arc::new(Core {
-            server: server.clone(),
-        });
+        let core = Arc::new(Core::new(server.clone()));
         (
             server.clone(),
             SimpleServer::mora_user_router(server),

@@ -546,24 +546,50 @@ paths:
 
   /core/v1/imports:
     post:
-      tags: [Sketch]
-      operationId: startImport
-      summary: Import `.apkg` or `.colpkg` as a job
-      description: '`.colpkg` replaces the collection; the core takes a snapshot first.'
-      x-mora-status: sketch
+      tags: [Decks]
+      operationId: importPackage
+      summary: Add a deck from an Anki package
+      description: |
+        `.apkg` or `.colpkg`, of any Anki version that writes them. Cards come
+        with their review history, deck settings, pictures and sound. The
+        package is added to the collection and replaces nothing: a `.colpkg`
+        is merged too.
+
+        Notes are matched by Anki's `guid`. A note that is already here gets
+        the texts of the package if they were edited later, its cards keep
+        their progress. So a repeat of the request is safe. A picture or a
+        sound under a name taken by another file is stored under a new name.
+
+        All or nothing: a refused package changes nothing. The answer comes
+        when the cards are in the collection, for a large package in a minute
+        or more; the import runs to the end even if the caller leaves.
       requestBody:
+        required: true
         content:
           application/octet-stream:
             schema:
               type: string
               contentMediaType: application/octet-stream
       responses:
-        '202':
-          description: Job created.
+        '200':
+          description: The deck is in the collection.
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/Job'}
-        '413': {$ref: '#/components/responses/TooLarge'}
+              schema: {$ref: '#/components/schemas/ImportResult'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413':
+          description: Over 250 MiB, or over 1 GiB when unpacked.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '422':
+          description: |
+            `package_invalid`: the file is damaged or is not an Anki package.
+            `package_too_new`: made by an Anki newer than the core knows.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503': {$ref: '#/components/responses/Busy'}
 
   /core/v1/exports:
     post:
@@ -1586,6 +1612,27 @@ components:
           type: array
           items: {$ref: '#/components/schemas/OpResult'}
 
+    ImportResult:
+      type: object
+      required: [cards_added, notes_added, notes_updated, notes_unchanged, decks]
+      properties:
+        cards_added: {type: integer, minimum: 0}
+        notes_added: {type: integer, minimum: 0}
+        notes_updated:
+          type: integer
+          minimum: 0
+          description: Were here already, edited later in the package.
+        notes_unchanged: {type: integer, minimum: 0}
+        decks:
+          type: array
+          description: Decks that hold the cards of the package, by name.
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id: {$ref: '#/components/schemas/AnkiId'}
+              name: {type: string, description: "Full name, levels joined by `::`."}
+
     Job:
       type: object
       description: Sketch.
@@ -1594,7 +1641,7 @@ components:
         id: {type: string, format: uuid}
         kind:
           type: string
-          enum: [import, export, optimize, restore]
+          enum: [export, optimize, restore]
         status:
           type: string
           enum: [queued, running, done, failed]

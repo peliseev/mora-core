@@ -63,6 +63,9 @@ pub struct SimpleServer {
 pub struct SimpleServerInner {
     /// hkey->user
     users: HashMap<String, User>,
+    /// Mora: users taken out of `users` by an operation that runs without the
+    /// lock, see mora_import().
+    mora_lent: std::collections::HashSet<String>,
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -149,7 +152,10 @@ impl SimpleServerInner {
         if users.is_empty() {
             whatever!("No users defined; SYNC_USER1 env var should be set.");
         }
-        Ok(Self { users })
+        Ok(Self {
+            users,
+            mora_lent: Default::default(),
+        })
     }
 }
 

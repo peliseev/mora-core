@@ -1,9 +1,11 @@
 // Copyright: Anki Software, LLC and contributors
+// Modified for Mora (mora-core), 2026-12-27.
 // License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
 
 mod cards;
 mod decks;
 mod media;
+pub mod mora;
 mod notes;
 
 use std::fs::File;
